@@ -1,0 +1,193 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { serve } from '@hono/node-server';
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { ensureSetupToken, isPasswordConfigured, requireAuth, verifyCsrfOrigin } from './auth/auth.js';
+import { config } from './config.js';
+import { closeDatabase, getDb, initDatabase } from './db/index.js';
+import { authRoutes } from './routes/auth.js';
+import { chainRoutes } from './routes/chains.js';
+import { groupRoutes } from './routes/groups.js';
+import { nodeRoutes } from './routes/nodes.js';
+import { profileRoutes } from './routes/profiles.js';
+import { rulesetRoutes } from './routes/rulesets.js';
+import { subRoutes } from './routes/sub.js';
+import { subscriptionRoutes } from './routes/subscriptions.js';
+import { systemRoutes } from './routes/system.js';
+import { startBackgroundScheduler, stopBackgroundScheduler } from './services/sync.js';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+};
+
+export function createApp(): Hono {
+  const app = new Hono();
+
+  // Security headers
+  app.use('*', async (c, next) => {
+    await next();
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'same-origin');
+    c.header(
+      'Content-Security-Policy',
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    );
+  });
+
+  // Healthcheck with DB verification
+  app.get('/healthz', (c) => {
+    try {
+      getDb().prepare('SELECT 1').get();
+      return c.json({ ok: true, time: new Date().toISOString() });
+    } catch {
+      return c.json({ ok: false }, 503);
+    }
+  });
+
+  // Public subscription delivery endpoints (token authenticated)
+  app.route('/sub', subRoutes);
+
+  // Body size limit (4MB) & CSRF Origin check for API endpoints
+  app.use(
+    '/api/*',
+    bodyLimit({
+      maxSize: 4 * 1024 * 1024,
+      onError: (c) => c.json({ error: '请求体过大（上限 4MB）' }, 413),
+    }),
+  );
+  app.use('/api/*', verifyCsrfOrigin);
+
+  // Auth endpoints
+  app.route('/api/auth', authRoutes);
+
+  // Protected admin API routes
+  app.use('/api/*', async (c, next) => {
+    if (c.req.path.startsWith('/api/auth/')) return next();
+    return requireAuth(c, next);
+  });
+
+  app.route('/api/subscriptions', subscriptionRoutes);
+  app.route('/api/nodes', nodeRoutes);
+  app.route('/api/chains', chainRoutes);
+  app.route('/api', rulesetRoutes);
+  app.route('/api', groupRoutes);
+  app.route('/api/profiles', profileRoutes);
+  app.route('/api/system', systemRoutes);
+
+  // Static SPA serving (web/dist)
+  app.get('*', (c) => {
+    if (c.req.path.startsWith('/api/') || c.req.path.startsWith('/sub/')) {
+      return c.json({ error: 'Not Found' }, 404);
+    }
+    const distDir = config.webDistDir;
+    if (!fs.existsSync(distDir)) {
+      return c.text('Frontend not built yet. Run "npm run build" or use Vite dev server.', 503);
+    }
+
+    const realDistDir = fs.realpathSync(distDir);
+    const reqPath = c.req.path === '/' ? '/index.html' : c.req.path;
+    const resolved = path.resolve(realDistDir, '.' + reqPath);
+    const rel = path.relative(realDistDir, resolved);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      return c.text('Forbidden', 403);
+    }
+
+    let filePath = resolved;
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      filePath = path.join(realDistDir, 'index.html');
+    }
+    if (!fs.existsSync(filePath)) {
+      return c.text('Not Found', 404);
+    }
+    const realFilePath = fs.realpathSync(filePath);
+    const realRel = path.relative(realDistDir, realFilePath);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel) || !fs.statSync(realFilePath).isFile()) {
+      return c.text('Forbidden', 403);
+    }
+
+    const ext = path.extname(realFilePath).toLowerCase();
+    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const data = fs.readFileSync(realFilePath);
+    const isHashedAsset = realRel.startsWith(`assets${path.sep}`);
+    const cacheControl =
+      ext === '.html'
+        ? 'no-cache'
+        : isHashedAsset
+          ? 'public, max-age=31536000, immutable'
+          : 'public, max-age=3600';
+
+    return new Response(data, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': cacheControl,
+      },
+    });
+  });
+
+  app.onError((err, c) => {
+    console.error('[server error]', err);
+    const message =
+      process.env.NODE_ENV === 'production' ? '服务器内部错误' : err.message || 'Internal Server Error';
+    return c.json({ error: message }, 500);
+  });
+
+  return app;
+}
+
+const currentFilePath = fileURLToPath(import.meta.url);
+const isMain = Boolean(process.argv[1] && path.resolve(process.argv[1]) === currentFilePath);
+
+if (isMain) {
+  initDatabase();
+  startBackgroundScheduler();
+  const app = createApp();
+  const server = serve(
+    {
+      fetch: app.fetch,
+      port: config.port,
+      hostname: config.host,
+    },
+    (info) => {
+      console.log(`SubForge listening on http://${info.address}:${info.port}`);
+      if (config.disableAuth) {
+        console.log('Auth mode: DISABLED (DISABLE_AUTH=true)');
+      } else if (!isPasswordConfigured()) {
+        const token = ensureSetupToken();
+        console.log('============================================================');
+        console.log(`First-time setup token: ${token}`);
+        console.log('Enter this token in the web UI to set your admin password.');
+        console.log('============================================================');
+      }
+    },
+  );
+
+  const shutdown = () => {
+    stopBackgroundScheduler();
+    const forceTimer = setTimeout(() => {
+      closeDatabase();
+      process.exit(1);
+    }, 8_000);
+    forceTimer.unref();
+
+    server.close(() => {
+      closeDatabase();
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

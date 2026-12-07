@@ -1,0 +1,739 @@
+<script setup lang="ts">
+import { computed, inject, onMounted, ref } from 'vue';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Copy,
+  Eye,
+  EyeOff,
+  FileCode2,
+  GripVertical,
+  KeyRound,
+  Pencil,
+  Pin,
+  Plus,
+  QrCode,
+  RotateCcw,
+  Save,
+  Trash2,
+} from 'lucide-vue-next';
+import { api, copyToClipboard, formatBytes } from '../api';
+import Badge from '../components/Badge.vue';
+import Modal from '../components/Modal.vue';
+import QrModal from '../components/QrModal.vue';
+import type {
+  ProfileItem,
+  ProfileNodeItem,
+  ProxyGroupItem,
+  RulesetItem,
+  SubscriptionItem,
+  ValidationIssue,
+} from '../types';
+
+const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => void>('notify')!;
+
+const profiles = ref<ProfileItem[]>([]);
+const subscriptions = ref<SubscriptionItem[]>([]);
+const groups = ref<ProxyGroupItem[]>([]);
+const rulesets = ref<RulesetItem[]>([]);
+
+// Edit Profile modal
+const editOpen = ref(false);
+const editingId = ref<string | null>(null);
+const form = ref({
+  name: '',
+  slug: '',
+  enabled: true,
+  source_ids: [] as string[],
+  include_custom_nodes: true,
+  include_chains: true,
+  auto_sort_mode: 'region_natural' as ProfileItem['auto_sort_mode'],
+  ruleset_ids: [] as string[],
+  group_ids: [] as string[],
+  aggregate_userinfo: true,
+  update_interval: 24,
+  final_target: '🚀 节点选择',
+  custom_base_yaml: '',
+});
+
+// QR Modal
+const qrOpen = ref(false);
+const qrTitle = ref('');
+const qrMihomoUrl = ref('');
+const qrBase64Url = ref('');
+
+// YAML Preview Modal
+const previewOpen = ref(false);
+const previewTitle = ref('');
+const previewData = ref<{
+  nodeCount: number;
+  groupCount: number;
+  ruleCount: number;
+  byteLength: number;
+  truncated: boolean;
+  issues: ValidationIssue[];
+  yaml: string;
+} | null>(null);
+
+// Node Ordering Modal
+const orderOpen = ref(false);
+const orderProfile = ref<ProfileItem | null>(null);
+const orderNodes = ref<ProfileNodeItem[]>([]);
+const orderSourceOrder = ref<string[]>([]);
+const orderAutoSort = ref<ProfileItem['auto_sort_mode']>('region_natural');
+const orderSearch = ref('');
+const orderSaving = ref(false);
+const dragIndex = ref<number | null>(null);
+
+const sourceLabelMap = computed(() => {
+  const m = new Map<string, string>();
+  m.set('chains', '链式代理');
+  m.set('custom', '自建节点');
+  for (const s of subscriptions.value) m.set(s.id, s.name);
+  return m;
+});
+
+const filteredOrderNodes = computed(() => {
+  const q = orderSearch.value.trim().toLowerCase();
+  const indexed = orderNodes.value.map((node, fullIdx) => ({ node, fullIdx }));
+  if (!q) return indexed;
+  return indexed.filter(
+    ({ node }) =>
+      node.name.toLowerCase().includes(q) ||
+      node.sourceName.toLowerCase().includes(q) ||
+      node.type.toLowerCase().includes(q),
+  );
+});
+
+function buildSubUrl(p: ProfileItem, format: 'mihomo' | 'base64') {
+  const origin = window.location.origin;
+  const ext = format === 'base64' ? 'txt' : 'yaml';
+  return `${origin}/sub/${p.token}/${p.slug}.${ext}`;
+}
+
+async function load() {
+  try {
+    const [pRes, sRes, gRes, rRes] = await Promise.all([
+      api<{ items: ProfileItem[] }>('/api/profiles'),
+      api<{ items: SubscriptionItem[] }>('/api/subscriptions'),
+      api<{ items: ProxyGroupItem[] }>('/api/groups'),
+      api<{ items: RulesetItem[] }>('/api/rulesets'),
+    ]);
+    profiles.value = pRes.items;
+    subscriptions.value = sRes.items;
+    groups.value = gRes.items;
+    rulesets.value = rRes.items;
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '加载失败', 'error');
+  }
+}
+
+function openCreate() {
+  editingId.value = null;
+  form.value = {
+    name: '',
+    slug: '',
+    enabled: true,
+    source_ids: [],
+    include_custom_nodes: true,
+    include_chains: true,
+    auto_sort_mode: 'region_natural',
+    ruleset_ids: [],
+    group_ids: [],
+    aggregate_userinfo: true,
+    update_interval: 24,
+    final_target: groups.value[0]?.name || 'DIRECT',
+    custom_base_yaml: '',
+  };
+  editOpen.value = true;
+}
+
+function openEdit(p: ProfileItem) {
+  editingId.value = p.id;
+  form.value = {
+    name: p.name,
+    slug: p.slug,
+    enabled: p.enabled,
+    source_ids: [...p.source_ids],
+    include_custom_nodes: p.include_custom_nodes,
+    include_chains: p.include_chains,
+    auto_sort_mode: p.auto_sort_mode,
+    ruleset_ids: [...p.ruleset_ids],
+    group_ids: [...p.group_ids],
+    aggregate_userinfo: p.aggregate_userinfo,
+    update_interval: p.update_interval,
+    final_target: p.final_target,
+    custom_base_yaml: p.custom_base_yaml,
+  };
+  editOpen.value = true;
+}
+
+function toggleArrayItem(arr: string[], id: string) {
+  const idx = arr.indexOf(id);
+  if (idx >= 0) arr.splice(idx, 1);
+  else arr.push(id);
+}
+
+async function saveProfile() {
+  try {
+    if (editingId.value) {
+      await api(`/api/profiles/${editingId.value}`, { method: 'PUT', body: form.value });
+      notify('订阅方案已更新');
+    } else {
+      await api('/api/profiles', { method: 'POST', body: form.value });
+      notify('订阅方案已创建');
+    }
+    editOpen.value = false;
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '保存失败', 'error');
+  }
+}
+
+async function deleteProfile(p: ProfileItem) {
+  if (!confirm(`确定删除订阅方案「${p.name}」？`)) return;
+  try {
+    await api(`/api/profiles/${p.id}`, { method: 'DELETE' });
+    notify('已删除');
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '删除失败', 'error');
+  }
+}
+
+async function resetToken(p: ProfileItem) {
+  if (!confirm(`确定重置「${p.name}」的订阅 Token？重置后旧链接会立即失效！`)) return;
+  try {
+    await api(`/api/profiles/${p.id}/reset-token`, { method: 'POST' });
+    notify('Token 已重置，请更新客户端订阅链接');
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '重置失败', 'error');
+  }
+}
+
+async function copyLink(p: ProfileItem, format: 'mihomo' | 'base64') {
+  const ok = await copyToClipboard(buildSubUrl(p, format));
+  if (ok) notify(format === 'mihomo' ? '已复制 Mihomo 订阅链接' : '已复制 Base64 订阅链接');
+}
+
+function openQr(p: ProfileItem) {
+  qrTitle.value = `${p.name} · 订阅链接与二维码`;
+  qrMihomoUrl.value = buildSubUrl(p, 'mihomo');
+  qrBase64Url.value = buildSubUrl(p, 'base64');
+  qrOpen.value = true;
+}
+
+async function openPreview(p: ProfileItem) {
+  previewTitle.value = `${p.name} · 合成配置预览与校验`;
+  previewOpen.value = true;
+  previewData.value = null;
+  try {
+    previewData.value = await api(`/api/profiles/${p.id}/preview`);
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '预览失败', 'error');
+  }
+}
+
+// --- Node Ordering Modal Logic ---
+
+async function openOrderModal(p: ProfileItem) {
+  orderProfile.value = p;
+  orderSearch.value = '';
+  orderAutoSort.value = p.auto_sort_mode;
+
+  // Build complete source priority list
+  const allSources = ['chains', 'custom', ...subscriptions.value.map((s) => s.id)];
+  const merged = [...p.source_order.filter((id) => allSources.includes(id))];
+  for (const id of allSources) {
+    if (!merged.includes(id)) merged.push(id);
+  }
+  orderSourceOrder.value = merged;
+
+  orderOpen.value = true;
+  await reloadOrderNodes(p.id);
+}
+
+async function reloadOrderNodes(profileId: string) {
+  try {
+    const res = await api<{ nodes: ProfileNodeItem[] }>(`/api/profiles/${profileId}/nodes`);
+    orderNodes.value = res.nodes;
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '加载节点列表失败', 'error');
+  }
+}
+
+function moveSourcePriority(idx: number, delta: number) {
+  const target = idx + delta;
+  if (target < 0 || target >= orderSourceOrder.value.length) return;
+  const list = [...orderSourceOrder.value];
+  const [item] = list.splice(idx, 1);
+  list.splice(target, 0, item);
+  orderSourceOrder.value = list;
+}
+
+function moveNodeByKey(stableKey: string, delta: number) {
+  const idx = orderNodes.value.findIndex((n) => n.stableKey === stableKey);
+  const target = idx + delta;
+  if (idx < 0 || target < 0 || target >= orderNodes.value.length) return;
+  const list = [...orderNodes.value];
+  const [item] = list.splice(idx, 1);
+  list.splice(target, 0, item);
+  orderNodes.value = list;
+}
+
+function onDragStart(idx: number) {
+  dragIndex.value = idx;
+}
+
+function onDrop(targetIdx: number) {
+  if (dragIndex.value === null || dragIndex.value === targetIdx) {
+    dragIndex.value = null;
+    return;
+  }
+  const list = [...orderNodes.value];
+  const [moved] = list.splice(dragIndex.value, 1);
+  list.splice(targetIdx, 0, moved);
+  orderNodes.value = list;
+  dragIndex.value = null;
+}
+
+function togglePin(node: ProfileNodeItem) {
+  node.pinned = !node.pinned;
+  // Visually float pinned items to top
+  const pinned = orderNodes.value.filter((n) => n.pinned);
+  const rest = orderNodes.value.filter((n) => !n.pinned);
+  orderNodes.value = [...pinned, ...rest];
+}
+
+function toggleExclude(node: ProfileNodeItem) {
+  node.excluded = !node.excluded;
+}
+
+async function applyAutoSortReset() {
+  if (!orderProfile.value) return;
+  orderSaving.value = true;
+  try {
+    // Save source_order + auto_sort_mode with empty manual node_order to recalculate cleanly
+    await api(`/api/profiles/${orderProfile.value.id}/order`, {
+      method: 'PUT',
+      body: {
+        source_order: orderSourceOrder.value,
+        auto_sort_mode: orderAutoSort.value,
+        node_order: [],
+        pinned_keys: orderNodes.value.filter((n) => n.pinned).map((n) => n.stableKey),
+        excluded_keys: orderNodes.value.filter((n) => n.excluded).map((n) => n.stableKey),
+      },
+    });
+    await reloadOrderNodes(orderProfile.value.id);
+    await load();
+    notify('已按来源优先级与自动排序器重新排列');
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '重排失败', 'error');
+  } finally {
+    orderSaving.value = false;
+  }
+}
+
+async function saveNodeOrder() {
+  if (!orderProfile.value) return;
+  orderSaving.value = true;
+  try {
+    await api(`/api/profiles/${orderProfile.value.id}/order`, {
+      method: 'PUT',
+      body: {
+        source_order: orderSourceOrder.value,
+        auto_sort_mode: orderAutoSort.value,
+        node_order: orderNodes.value.map((n) => n.stableKey),
+        pinned_keys: orderNodes.value.filter((n) => n.pinned).map((n) => n.stableKey),
+        excluded_keys: orderNodes.value.filter((n) => n.excluded).map((n) => n.stableKey),
+      },
+    });
+    notify('节点顺序已保存（后续机场刷新将保持已有节点位置）');
+    orderOpen.value = false;
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '保存失败', 'error');
+  } finally {
+    orderSaving.value = false;
+  }
+}
+
+onMounted(load);
+</script>
+
+<template>
+  <div class="space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="text-lg font-semibold text-slate-900">订阅方案与节点排序</h2>
+        <p class="text-xs text-slate-500">每个方案拥有独立高熵 Token，可自由拖拽调整节点顺序、置顶或临时排除单节点。</p>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" @click="openCreate">
+        <Plus class="h-4 w-4" />
+        新建方案
+      </button>
+    </div>
+
+    <div class="grid gap-4">
+      <div v-for="p in profiles" :key="p.id" class="card p-5 space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-base font-semibold text-slate-900">{{ p.name }}</span>
+              <Badge tone="neutral">{{ p.slug }}.yaml</Badge>
+              <Badge :tone="p.enabled ? 'green' : 'red'">{{ p.enabled ? '已启用' : '已停用' }}</Badge>
+              <Badge v-if="p.node_order.length > 0" tone="blue">已自定义节点序</Badge>
+              <Badge v-if="p.excluded_keys.length > 0" tone="amber">排除 {{ p.excluded_keys.length }} 节点</Badge>
+            </div>
+            <div class="font-mono text-xs text-slate-400 break-all">
+              {{ buildSubUrl(p, 'mihomo') }}
+            </div>
+          </div>
+
+          <div class="flex flex-wrap gap-1.5">
+            <button type="button" class="btn btn-primary btn-sm" @click="copyLink(p, 'mihomo')">
+              <Copy class="h-3.5 w-3.5" />
+              复制 Mihomo 链接
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="openQr(p)">
+              <QrCode class="h-3.5 w-3.5" />
+              二维码 / Base64
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="openOrderModal(p)">
+              <ArrowUpDown class="h-3.5 w-3.5" />
+              调整节点顺序
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="openPreview(p)">
+              <FileCode2 class="h-3.5 w-3.5" />
+              预览校验
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" title="重置 Token" @click="resetToken(p)">
+              <KeyRound class="h-3.5 w-3.5" />
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="openEdit(p)">
+              <Pencil class="h-3.5 w-3.5" />
+            </button>
+            <button type="button" class="btn btn-danger btn-sm" @click="deleteProfile(p)">
+              <Trash2 class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-x-5 gap-y-1 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
+          <span>机场来源：{{ p.source_ids.length === 0 ? '全部已启用机场' : `已选 ${p.source_ids.length} 个` }}</span>
+          <span>自建节点：{{ p.include_custom_nodes ? '包含' : '不含' }}</span>
+          <span>链式代理：{{ p.include_chains ? '包含' : '不含' }}</span>
+          <span>兜底策略：{{ p.final_target }}</span>
+          <span>汇总流量头：{{ p.aggregate_userinfo ? '开启' : '关闭' }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Node Ordering Modal -->
+    <Modal
+      :open="orderOpen"
+      :title="orderProfile ? `${orderProfile.name} · 节点排序与管理` : '节点排序'"
+      max-width="max-w-4xl"
+      @close="orderOpen = false"
+    >
+      <div class="space-y-4">
+        <!-- Tier 1 & Tier 2 controls -->
+        <div class="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 sm:grid-cols-2">
+          <div>
+            <div class="mb-1.5 text-xs font-semibold text-slate-700">第一层：来源大类优先级</div>
+            <div class="space-y-1">
+              <div
+                v-for="(srcId, idx) in orderSourceOrder"
+                :key="srcId"
+                class="flex items-center justify-between rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <span class="font-medium text-slate-700">{{ idx + 1 }}. {{ sourceLabelMap.get(srcId) || srcId }}</span>
+                <div class="flex gap-0.5">
+                  <button type="button" class="p-0.5 text-slate-400 hover:text-slate-800 cursor-pointer" :disabled="idx === 0" @click="moveSourcePriority(idx, -1)">
+                    <ArrowUp class="h-3.5 w-3.5" />
+                  </button>
+                  <button type="button" class="p-0.5 text-slate-400 hover:text-slate-800 cursor-pointer" :disabled="idx === orderSourceOrder.length - 1" @click="moveSourcePriority(idx, 1)">
+                    <ArrowDown class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex flex-col justify-between space-y-3">
+            <div>
+              <div class="mb-1.5 text-xs font-semibold text-slate-700">第二层：自动排序器</div>
+              <select v-model="orderAutoSort" class="select w-full">
+                <option value="region_natural">按地区顺序（港→台→日→新→美→欧）+ 自然序</option>
+                <option value="name_natural">按节点名称自然排序 (1, 2, ..., 10)</option>
+                <option value="none">保持来源原始顺序</option>
+              </select>
+              <p class="mt-1.5 text-[11px] text-slate-500">
+                点击下方「应用重排」会按第一/二层规则重置下方手动顺序；直接拖拽下方节点并点「保存顺序」会按稳定键记住每个节点位置。
+              </p>
+            </div>
+            <div>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm w-full"
+                :disabled="orderSaving"
+                @click="applyAutoSortReset"
+              >
+                <RotateCcw class="h-3.5 w-3.5" />
+                按来源优先级 + 自动排序器重排
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tier 3: Manual Drag & Drop list -->
+        <div class="space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="text-xs font-semibold text-slate-700">
+              第三层：节点级拖拽排序（共 {{ orderNodes.length }} 个，有效 {{ orderNodes.filter((n) => !n.excluded).length }} 个）
+            </div>
+            <input
+              v-model="orderSearch"
+              type="text"
+              class="input max-w-xs py-1.5 text-xs"
+              placeholder="搜索节点名 / 来源 / 协议..."
+            />
+          </div>
+
+          <div v-if="orderNodes.length === 0" class="rounded-lg border border-slate-200 p-8 text-center text-xs text-slate-400">
+            当前方案没有节点，请先同步机场订阅或添加自建节点。
+          </div>
+
+          <div v-else class="max-h-[45vh] overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
+            <div
+              v-for="{ node, fullIdx } in filteredOrderNodes"
+              :key="node.stableKey"
+              :draggable="!orderSearch.trim()"
+              class="flex items-center justify-between gap-2 px-3 py-2 text-xs transition hover:bg-slate-50"
+              :class="{
+                'bg-blue-50/40': node.pinned,
+                'opacity-45 bg-slate-50': node.excluded,
+                'cursor-grab': !orderSearch.trim(),
+              }"
+              @dragstart="onDragStart(fullIdx)"
+              @dragover.prevent
+              @drop="onDrop(fullIdx)"
+            >
+              <div class="flex items-center gap-2 min-w-0 flex-1">
+                <GripVertical v-if="!orderSearch.trim()" class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span class="w-6 shrink-0 text-right font-mono text-[11px] text-slate-400">{{ fullIdx + 1 }}</span>
+                <span class="truncate font-medium text-slate-800" :class="{ 'line-through': node.excluded }">
+                  {{ node.name }}
+                </span>
+                <Badge tone="neutral">{{ node.type }}</Badge>
+                <Badge :tone="node.isChain ? 'amber' : 'blue'">{{ node.sourceName }}</Badge>
+                <span v-if="node.dialerProxy" class="hidden sm:inline text-[11px] text-slate-400">
+                  经由 {{ node.dialerProxy }}
+                </span>
+              </div>
+
+              <div class="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  class="rounded p-1 hover:bg-slate-200/70 cursor-pointer"
+                  :class="node.pinned ? 'text-blue-600' : 'text-slate-400'"
+                  title="置顶"
+                  @click="togglePin(node)"
+                >
+                  <Pin class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded p-1 hover:bg-slate-200/70 cursor-pointer"
+                  :class="node.excluded ? 'text-rose-600' : 'text-slate-400'"
+                  :title="node.excluded ? '恢复节点' : '在此方案中排除'"
+                  @click="toggleExclude(node)"
+                >
+                  <EyeOff v-if="node.excluded" class="h-3.5 w-3.5" />
+                  <Eye v-else class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                  title="上移"
+                  @click="moveNodeByKey(node.stableKey, -1)"
+                >
+                  <ArrowUp class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                  title="下移"
+                  @click="moveNodeByKey(node.stableKey, 1)"
+                >
+                  <ArrowDown class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="orderOpen = false">取消</button>
+        <button type="button" class="btn btn-primary" :disabled="orderSaving" @click="saveNodeOrder">
+          <Save class="h-3.5 w-3.5" />
+          {{ orderSaving ? '保存中...' : '保存节点顺序' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Edit Profile Modal -->
+    <Modal :open="editOpen" :title="editingId ? '编辑订阅方案' : '新建订阅方案'" max-width="max-w-2xl" @close="editOpen = false">
+      <div class="space-y-4">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">方案名称 *</label>
+            <input v-model="form.name" type="text" class="input" placeholder="例如：主力全量 / 手机精简" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">英文文件名标识 (slug) *</label>
+            <input v-model="form.slug" type="text" class="input font-mono text-xs" placeholder="例如：main / mobile" />
+          </div>
+        </div>
+
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-700">选择机场来源（全不选 = 包含全部已启用机场）</label>
+          <div class="flex flex-wrap gap-2">
+            <button
+              v-for="s in subscriptions"
+              :key="s.id"
+              type="button"
+              class="rounded-md border px-2.5 py-1 text-xs cursor-pointer transition"
+              :class="
+                form.source_ids.includes(s.id)
+                  ? 'border-blue-500 bg-blue-50 text-blue-700'
+                  : 'border-slate-300 bg-white text-slate-600'
+              "
+              @click="toggleArrayItem(form.source_ids, s.id)"
+            >
+              {{ s.name }}
+            </button>
+            <span v-if="subscriptions.length === 0" class="text-xs text-slate-400">暂无机场订阅</span>
+          </div>
+        </div>
+
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-700">选择规则集（全不选 = 包含全部已启用规则集）</label>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="rs in rulesets"
+              :key="rs.id"
+              type="button"
+              class="rounded-md border px-2 py-1 text-xs cursor-pointer transition"
+              :class="
+                form.ruleset_ids.includes(rs.id)
+                  ? 'border-blue-500 bg-blue-50 text-blue-700'
+                  : 'border-slate-300 bg-white text-slate-600'
+              "
+              @click="toggleArrayItem(form.ruleset_ids, rs.id)"
+            >
+              {{ rs.name }}
+            </button>
+          </div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">兜底策略 (MATCH)</label>
+            <select v-model="form.final_target" class="select w-full">
+              <option v-for="g in groups" :key="g.id" :value="g.name">{{ g.name }}</option>
+              <option value="DIRECT">DIRECT</option>
+              <option value="REJECT">REJECT</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">客户端更新周期 (小时)</label>
+            <input v-model.number="form.update_interval" type="number" min="1" class="input" />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-5">
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="form.include_custom_nodes" type="checkbox" class="rounded border-slate-300" />
+            包含自建节点
+          </label>
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="form.include_chains" type="checkbox" class="rounded border-slate-300" />
+            包含链式代理
+          </label>
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="form.aggregate_userinfo" type="checkbox" class="rounded border-slate-300" />
+            汇总机场流量头
+          </label>
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="form.enabled" type="checkbox" class="rounded border-slate-300" />
+            允许客户端拉取
+          </label>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-700">方案独立基础 YAML 覆写（可选，留空使用全局模板）</label>
+          <textarea
+            v-model="form.custom_base_yaml"
+            rows="4"
+            class="input font-mono text-xs"
+            placeholder="留空则继承全局 Mihomo 基础模板"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="editOpen = false">取消</button>
+        <button type="button" class="btn btn-primary" @click="saveProfile">保存</button>
+      </template>
+    </Modal>
+
+    <!-- YAML Preview Modal -->
+    <Modal :open="previewOpen" :title="previewTitle" max-width="max-w-4xl" @close="previewOpen = false">
+      <div v-if="!previewData" class="py-10 text-center text-sm text-slate-400">正在实时合成并校验...</div>
+      <div v-else class="space-y-3">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <Badge tone="blue">节点 {{ previewData.nodeCount }}</Badge>
+          <Badge tone="blue">策略组 {{ previewData.groupCount }}</Badge>
+          <Badge tone="blue">内联规则 {{ previewData.ruleCount.toLocaleString() }}</Badge>
+          <Badge tone="neutral">大小 {{ formatBytes(previewData.byteLength) }}</Badge>
+          <Badge :tone="previewData.issues.some((i) => i.level === 'error') ? 'red' : previewData.issues.length > 0 ? 'amber' : 'green'">
+            {{ previewData.issues.length === 0 ? '校验通过' : `${previewData.issues.length} 条提示` }}
+          </Badge>
+        </div>
+
+        <div v-if="previewData.issues.length > 0" class="space-y-1.5">
+          <div
+            v-for="(issue, idx) in previewData.issues"
+            :key="idx"
+            class="flex items-start gap-2 rounded-lg border px-3 py-2 text-xs"
+            :class="
+              issue.level === 'error'
+                ? 'border-rose-200 bg-rose-50 text-rose-700'
+                : 'border-amber-200 bg-amber-50 text-amber-800'
+            "
+          >
+            <AlertTriangle class="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span>{{ issue.message }}</span>
+          </div>
+        </div>
+
+        <div v-if="previewData.truncated" class="text-xs text-slate-500">
+          注：生成配置较大，预览已截断前 120KB；客户端拉取时会返回完整配置并自动 Gzip 压缩。
+        </div>
+        <pre class="max-h-[55vh] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs text-slate-700 leading-relaxed">{{ previewData.yaml }}</pre>
+      </div>
+    </Modal>
+
+    <QrModal
+      :open="qrOpen"
+      :title="qrTitle"
+      :mihomo-url="qrMihomoUrl"
+      :base64-url="qrBase64Url"
+      @close="qrOpen = false"
+    />
+  </div>
+</template>

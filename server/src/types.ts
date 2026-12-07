@@ -1,0 +1,189 @@
+export interface ProxyNode {
+  name: string;
+  type: string;
+  server: string;
+  port: number;
+  [key: string]: unknown;
+}
+
+export interface RenameRule {
+  pattern: string;
+  replacement: string;
+}
+
+export interface SubscriptionUserinfo {
+  upload?: number;
+  download?: number;
+  total?: number;
+  expire?: number;
+}
+
+export interface SubscriptionRecord {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  user_agent: string;
+  fetch_proxy: string;
+  prefix: string;
+  include_regex: string;
+  exclude_regex: string;
+  rename_rules: RenameRule[];
+  udp_override: 'inherit' | 'true' | 'false';
+  skip_cert_override: 'inherit' | 'true' | 'false';
+  cached_nodes: ProxyNode[];
+  raw_node_count: number;
+  userinfo: SubscriptionUserinfo;
+  last_sync_at: number | null;
+  last_status: 'never' | 'ok' | 'error';
+  last_error: string;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CustomNodeRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  proxy: ProxyNode;
+  source_uri: string;
+  dialer_proxy: string;
+  tags: string[];
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChainProxyRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  landing_key: string; // e.g. custom:<id> or sub:<subId>:<originalName>
+  dialer_proxy: string; // proxy group name or node name
+  override_json: Record<string, unknown>;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RulesetRecord {
+  id: string;
+  name: string;
+  url: string;
+  target: string;
+  format: 'auto' | 'classical' | 'domain' | 'ipcidr' | 'list';
+  enabled: boolean;
+  use_mirror: boolean;
+  fetch_proxy: string;
+  no_resolve: boolean;
+  cached_rules: string[];
+  rule_count: number;
+  last_sync_at: number | null;
+  last_status: 'never' | 'ok' | 'error';
+  last_error: string;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CustomRuleRecord {
+  id: string;
+  rule_type: string;
+  payload: string;
+  target: string;
+  no_resolve: boolean;
+  comment: string;
+  enabled: boolean;
+  sort_order: number;
+  created_at: number;
+}
+
+export type ProxyGroupType = 'select' | 'url-test' | 'fallback' | 'load-balance';
+
+export interface ProxyGroupRecord {
+  id: string;
+  name: string;
+  type: ProxyGroupType;
+  include_sources: string[]; // empty = all enabled sources in profile; values: 'chains', 'custom', or subscription ids
+  filter_regex: string;
+  exclude_regex: string;
+  static_proxies: string[]; // group names, DIRECT, REJECT, etc.
+  include_all_proxies: boolean;
+  url: string;
+  interval: number;
+  tolerance: number;
+  lazy: boolean;
+  strategy: string;
+  enabled: boolean;
+  sort_order: number;
+  created_at: number;
+}
+
+export type AutoSortMode = 'none' | 'region_natural' | 'name_natural';
+
+export interface ProfileRecord {
+  id: string;
+  name: string;
+  slug: string;
+  token: string;
+  enabled: boolean;
+  source_ids: string[]; // empty = all enabled subscriptions
+  include_custom_nodes: boolean;
+  include_chains: boolean;
+  source_order: string[]; // ['chains', 'custom', subId1, subId2...]
+  auto_sort_mode: AutoSortMode;
+  node_order: string[]; // array of stableKey
+  pinned_keys: string[];
+  excluded_keys: string[];
+  ruleset_ids: string[]; // empty = all enabled rulesets
+  group_ids: string[]; // empty = all enabled proxy groups
+  aggregate_userinfo: boolean;
+  update_interval: number;
+  custom_base_yaml: string;
+  final_target: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AuditLogRecord {
+  id: number;
+  profile_id: string;
+  profile_name: string;
+  format: string;
+  status: number;
+  ip: string;
+  ua: string;
+  node_count: number;
+  rule_count: number;
+  duration_ms: number;
+  message: string;
+  created_at: number;
+}
+
+export interface ResolvedNode {
+  stableKey: string;
+  sourceId: string; // 'chains' | 'custom' | subscription.id
+  sourceName: string;
+  originalName: string;
+  proxy: ProxyNode;
+  pinned: boolean;
+  excluded: boolean;
+  isChain: boolean;
+}
+
+export interface ValidationIssue {
+  level: 'error' | 'warning';
+  message: string;
+}
+
+export interface ComposedResult {
+  yaml: string;
+  base64: string;
+  nodes: ResolvedNode[];
+  activeNodes: ResolvedNode[];
+  groupNames: string[];
+  ruleCount: number;
+  userinfo: SubscriptionUserinfo | null;
+  issues: ValidationIssue[];
+}

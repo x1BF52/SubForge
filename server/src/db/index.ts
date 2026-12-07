@@ -1,0 +1,643 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { config } from '../config.js';
+import type {
+  AuditLogRecord,
+  AutoSortMode,
+  ChainProxyRecord,
+  CustomNodeRecord,
+  CustomRuleRecord,
+  ProfileRecord,
+  ProxyGroupRecord,
+  ProxyGroupType,
+  ProxyNode,
+  RenameRule,
+  RulesetRecord,
+  SubscriptionRecord,
+  SubscriptionUserinfo,
+} from '../types.js';
+import {
+  DEFAULT_BASE_TEMPLATE_YAML,
+  DEFAULT_PROXY_GROUPS,
+  DEFAULT_RULESETS,
+} from './defaults.js';
+
+let dbInstance: DatabaseSync | null = null;
+
+export function genId(prefix = ''): string {
+  const rand = crypto.randomBytes(8).toString('hex');
+  return prefix ? `${prefix}_${rand}` : rand;
+}
+
+export function genToken(): string {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(fallback) && !Array.isArray(parsed)) return fallback;
+    if (!Array.isArray(fallback) && typeof fallback === 'object' && fallback !== null) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
+    }
+    return parsed as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function initDatabase(dbPath?: string): DatabaseSync {
+  if (dbInstance && !dbPath) return dbInstance;
+  const resolvedPath = dbPath || path.join(config.dataDir, 'subforge.db');
+  if (resolvedPath !== ':memory:') {
+    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true, mode: 0o700 });
+  }
+  const db = new DatabaseSync(resolvedPath);
+  if (resolvedPath !== ':memory:') {
+    try {
+      fs.chmodSync(resolvedPath, 0o600);
+    } catch {
+      // Ignore on filesystems that don't support POSIX chmod
+    }
+  }
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 5000;
+
+    CREATE TABLE IF NOT EXISTS kv_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      ip TEXT DEFAULT '',
+      ua TEXT DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      user_agent TEXT NOT NULL DEFAULT 'clash-verge/v2.2.3',
+      fetch_proxy TEXT DEFAULT '',
+      prefix TEXT DEFAULT '',
+      include_regex TEXT DEFAULT '',
+      exclude_regex TEXT DEFAULT '',
+      rename_rules TEXT DEFAULT '[]',
+      udp_override TEXT DEFAULT 'inherit',
+      skip_cert_override TEXT DEFAULT 'inherit',
+      cached_nodes TEXT DEFAULT '[]',
+      raw_node_count INTEGER DEFAULT 0,
+      userinfo TEXT DEFAULT '{}',
+      last_sync_at INTEGER,
+      last_status TEXT DEFAULT 'never',
+      last_error TEXT DEFAULT '',
+      sort_order INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS custom_nodes (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      proxy_json TEXT NOT NULL,
+      source_uri TEXT DEFAULT '',
+      dialer_proxy TEXT DEFAULT '',
+      tags TEXT DEFAULT '[]',
+      sort_order INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chain_proxies (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      landing_key TEXT NOT NULL,
+      dialer_proxy TEXT NOT NULL,
+      override_json TEXT DEFAULT '{}',
+      sort_order INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS rulesets (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      target TEXT NOT NULL,
+      format TEXT NOT NULL DEFAULT 'auto',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      use_mirror INTEGER NOT NULL DEFAULT 1,
+      fetch_proxy TEXT DEFAULT '',
+      no_resolve INTEGER NOT NULL DEFAULT 1,
+      cached_rules TEXT DEFAULT '[]',
+      rule_count INTEGER DEFAULT 0,
+      last_sync_at INTEGER,
+      last_status TEXT DEFAULT 'never',
+      last_error TEXT DEFAULT '',
+      sort_order INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS custom_rules (
+      id TEXT PRIMARY KEY,
+      rule_type TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      target TEXT NOT NULL,
+      no_resolve INTEGER NOT NULL DEFAULT 0,
+      comment TEXT DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS proxy_groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL,
+      include_sources TEXT DEFAULT '[]',
+      filter_regex TEXT DEFAULT '',
+      exclude_regex TEXT DEFAULT '',
+      static_proxies TEXT DEFAULT '[]',
+      include_all_proxies INTEGER NOT NULL DEFAULT 0,
+      url TEXT DEFAULT 'https://www.gstatic.com/generate_204',
+      interval INTEGER DEFAULT 300,
+      tolerance INTEGER DEFAULT 50,
+      lazy INTEGER NOT NULL DEFAULT 1,
+      strategy TEXT DEFAULT 'consistent-hashing',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS profiles (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL UNIQUE,
+      token TEXT NOT NULL UNIQUE,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      source_ids TEXT DEFAULT '[]',
+      include_custom_nodes INTEGER NOT NULL DEFAULT 1,
+      include_chains INTEGER NOT NULL DEFAULT 1,
+      source_order TEXT DEFAULT '["chains","custom"]',
+      auto_sort_mode TEXT DEFAULT 'none',
+      node_order TEXT DEFAULT '[]',
+      pinned_keys TEXT DEFAULT '[]',
+      excluded_keys TEXT DEFAULT '[]',
+      ruleset_ids TEXT DEFAULT '[]',
+      group_ids TEXT DEFAULT '[]',
+      aggregate_userinfo INTEGER NOT NULL DEFAULT 1,
+      update_interval INTEGER DEFAULT 24,
+      custom_base_yaml TEXT DEFAULT '',
+      final_target TEXT DEFAULT '🚀 节点选择',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      profile_id TEXT DEFAULT '',
+      profile_name TEXT DEFAULT '',
+      format TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      ip TEXT DEFAULT '',
+      ua TEXT DEFAULT '',
+      node_count INTEGER DEFAULT 0,
+      rule_count INTEGER DEFAULT 0,
+      duration_ms INTEGER DEFAULT 0,
+      message TEXT DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+  `);
+
+  dbInstance = db;
+  seedInitialData(db);
+
+  // Initialize password hash once from ADMIN_PASSWORD env if not already stored
+  if (config.adminPassword) {
+    const existingHash = db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'password_hash'")
+      .get() as { value: string } | undefined;
+    if (!existingHash?.value) {
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = crypto.scryptSync(config.adminPassword, salt, 64).toString('hex');
+      db.prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?)').run(
+        'password_hash',
+        `scrypt$${salt}$${hash}`,
+      );
+    }
+  }
+
+  return db;
+}
+
+export function closeDatabase(): void {
+  if (dbInstance) {
+    try {
+      dbInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore for :memory:
+    }
+    try {
+      dbInstance.close();
+    } catch {
+      // ignore
+    }
+    dbInstance = null;
+  }
+}
+
+export function getDb(): DatabaseSync {
+  if (!dbInstance) {
+    return initDatabase();
+  }
+  return dbInstance;
+}
+
+export function getSetting(key: string, fallback = ''): string {
+  const row = getDb()
+    .prepare('SELECT value FROM kv_settings WHERE key = ?')
+    .get(key) as { value: string } | undefined;
+  return row ? row.value : fallback;
+}
+
+export function setSetting(key: string, value: string): void {
+  getDb()
+    .prepare(
+      'INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    )
+    .run(key, value);
+}
+
+function seedInitialData(db: DatabaseSync): void {
+  const initialized = db
+    .prepare("SELECT value FROM kv_settings WHERE key = 'initialized'")
+    .get() as { value: string } | undefined;
+
+  if (initialized?.value === '1') return;
+
+  const now = Date.now();
+  const upsertSetting = db.prepare(
+    'INSERT OR IGNORE INTO kv_settings (key, value) VALUES (?, ?)',
+  );
+  upsertSetting.run('base_template_yaml', DEFAULT_BASE_TEMPLATE_YAML);
+  upsertSetting.run('global_proxy', config.defaultFetchProxy);
+  upsertSetting.run('github_mirror', config.defaultGithubMirror);
+  upsertSetting.run('auto_sync_interval_min', '360');
+  upsertSetting.run('ruleset_sync_interval_min', '1440');
+
+  const insertRuleset = db.prepare(`
+    INSERT INTO rulesets (id, name, url, target, format, enabled, use_mirror, fetch_proxy, no_resolve, cached_rules, rule_count, last_status, sort_order, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, '', ?, '[]', 0, 'never', ?, ?, ?)
+  `);
+  DEFAULT_RULESETS.forEach((rs, idx) => {
+    insertRuleset.run(
+      genId('rs'),
+      rs.name,
+      rs.url,
+      rs.target,
+      rs.format,
+      rs.enabled ? 1 : 0,
+      rs.no_resolve ? 1 : 0,
+      idx,
+      now,
+      now,
+    );
+  });
+
+  const insertGroup = db.prepare(`
+    INSERT INTO proxy_groups (id, name, type, include_sources, filter_regex, exclude_regex, static_proxies, include_all_proxies, url, interval, tolerance, lazy, strategy, enabled, sort_order, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'https://www.gstatic.com/generate_204', 300, 50, 1, 'consistent-hashing', 1, ?, ?)
+  `);
+  DEFAULT_PROXY_GROUPS.forEach((g, idx) => {
+    insertGroup.run(
+      genId('grp'),
+      g.name,
+      g.type,
+      JSON.stringify(g.include_sources),
+      g.filter_regex,
+      g.exclude_regex,
+      JSON.stringify(g.static_proxies),
+      g.include_all_proxies ? 1 : 0,
+      idx,
+      now,
+    );
+  });
+
+  // Create default main profile
+  db.prepare(`
+    INSERT INTO profiles (id, name, slug, token, enabled, source_ids, include_custom_nodes, include_chains, source_order, auto_sort_mode, node_order, pinned_keys, excluded_keys, ruleset_ids, group_ids, aggregate_userinfo, update_interval, custom_base_yaml, final_target, created_at, updated_at)
+    VALUES (?, '主力配置', 'main', ?, 1, '[]', 1, 1, '["chains","custom"]', 'region_natural', '[]', '[]', '[]', '[]', '[]', 1, 24, '', '🚀 节点选择', ?, ?)
+  `).run(genId('prof'), genToken(), now, now);
+
+  upsertSetting.run('initialized', '1');
+}
+
+// --- Row mappers ---
+
+export function listSubscriptions(): SubscriptionRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM subscriptions ORDER BY sort_order ASC, created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapSubscription);
+}
+
+export function getSubscription(id: string): SubscriptionRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM subscriptions WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapSubscription(row) : null;
+}
+
+function mapSubscription(row: Record<string, unknown>): SubscriptionRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    url: String(row.url),
+    enabled: Boolean(row.enabled),
+    user_agent: String(row.user_agent || 'clash-verge/v2.2.3'),
+    fetch_proxy: String(row.fetch_proxy || ''),
+    prefix: String(row.prefix || ''),
+    include_regex: String(row.include_regex || ''),
+    exclude_regex: String(row.exclude_regex || ''),
+    rename_rules: safeJsonParse<RenameRule[]>(row.rename_rules, []),
+    udp_override: (row.udp_override as SubscriptionRecord['udp_override']) || 'inherit',
+    skip_cert_override:
+      (row.skip_cert_override as SubscriptionRecord['skip_cert_override']) || 'inherit',
+    cached_nodes: safeJsonParse<ProxyNode[]>(row.cached_nodes, []),
+    raw_node_count: Number(row.raw_node_count || 0),
+    userinfo: safeJsonParse<SubscriptionUserinfo>(row.userinfo, {}),
+    last_sync_at: row.last_sync_at ? Number(row.last_sync_at) : null,
+    last_status: (row.last_status as SubscriptionRecord['last_status']) || 'never',
+    last_error: String(row.last_error || ''),
+    sort_order: Number(row.sort_order || 0),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function listCustomNodes(): CustomNodeRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM custom_nodes ORDER BY sort_order ASC, created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapCustomNode);
+}
+
+export function getCustomNode(id: string): CustomNodeRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM custom_nodes WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapCustomNode(row) : null;
+}
+
+function mapCustomNode(row: Record<string, unknown>): CustomNodeRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    enabled: Boolean(row.enabled),
+    proxy: safeJsonParse<ProxyNode>(row.proxy_json, {
+      name: String(row.name),
+      type: 'ss',
+      server: '',
+      port: 443,
+    }),
+    source_uri: String(row.source_uri || ''),
+    dialer_proxy: String(row.dialer_proxy || ''),
+    tags: safeJsonParse<string[]>(row.tags, []),
+    sort_order: Number(row.sort_order || 0),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function listChainProxies(): ChainProxyRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM chain_proxies ORDER BY sort_order ASC, created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapChainProxy);
+}
+
+export function getChainProxy(id: string): ChainProxyRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM chain_proxies WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapChainProxy(row) : null;
+}
+
+function mapChainProxy(row: Record<string, unknown>): ChainProxyRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    enabled: Boolean(row.enabled),
+    landing_key: String(row.landing_key),
+    dialer_proxy: String(row.dialer_proxy),
+    override_json: safeJsonParse<Record<string, unknown>>(row.override_json, {}),
+    sort_order: Number(row.sort_order || 0),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function listRulesets(): RulesetRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM rulesets ORDER BY sort_order ASC, created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapRuleset);
+}
+
+export function getRuleset(id: string): RulesetRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM rulesets WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapRuleset(row) : null;
+}
+
+function mapRuleset(row: Record<string, unknown>): RulesetRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    url: String(row.url),
+    target: String(row.target),
+    format: (row.format as RulesetRecord['format']) || 'auto',
+    enabled: Boolean(row.enabled),
+    use_mirror: Boolean(row.use_mirror),
+    fetch_proxy: String(row.fetch_proxy || ''),
+    no_resolve: Boolean(row.no_resolve),
+    cached_rules: safeJsonParse<string[]>(row.cached_rules, []),
+    rule_count: Number(row.rule_count || 0),
+    last_sync_at: row.last_sync_at ? Number(row.last_sync_at) : null,
+    last_status: (row.last_status as RulesetRecord['last_status']) || 'never',
+    last_error: String(row.last_error || ''),
+    sort_order: Number(row.sort_order || 0),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function listCustomRules(): CustomRuleRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM custom_rules ORDER BY sort_order ASC, created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    rule_type: String(row.rule_type),
+    payload: String(row.payload),
+    target: String(row.target),
+    no_resolve: Boolean(row.no_resolve),
+    comment: String(row.comment || ''),
+    enabled: Boolean(row.enabled),
+    sort_order: Number(row.sort_order || 0),
+    created_at: Number(row.created_at),
+  }));
+}
+
+export function listProxyGroups(): ProxyGroupRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM proxy_groups ORDER BY sort_order ASC, created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapProxyGroup);
+}
+
+export function getProxyGroup(id: string): ProxyGroupRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM proxy_groups WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapProxyGroup(row) : null;
+}
+
+function mapProxyGroup(row: Record<string, unknown>): ProxyGroupRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    type: (row.type as ProxyGroupType) || 'select',
+    include_sources: safeJsonParse<string[]>(row.include_sources, []),
+    filter_regex: String(row.filter_regex || ''),
+    exclude_regex: String(row.exclude_regex || ''),
+    static_proxies: safeJsonParse<string[]>(row.static_proxies, []),
+    include_all_proxies: Boolean(row.include_all_proxies),
+    url: String(row.url || 'https://www.gstatic.com/generate_204'),
+    interval: Number(row.interval || 300),
+    tolerance: Number(row.tolerance || 50),
+    lazy: Boolean(row.lazy),
+    strategy: String(row.strategy || 'consistent-hashing'),
+    enabled: Boolean(row.enabled),
+    sort_order: Number(row.sort_order || 0),
+    created_at: Number(row.created_at),
+  };
+}
+
+export function listProfiles(): ProfileRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM profiles ORDER BY created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapProfile);
+}
+
+export function getProfile(id: string): ProfileRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM profiles WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapProfile(row) : null;
+}
+
+export function getProfileByToken(token: string): ProfileRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM profiles WHERE token = ?')
+    .get(token) as Record<string, unknown> | undefined;
+  return row ? mapProfile(row) : null;
+}
+
+export function getProfileBySlug(slug: string): ProfileRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM profiles WHERE slug = ?')
+    .get(slug) as Record<string, unknown> | undefined;
+  return row ? mapProfile(row) : null;
+}
+
+function mapProfile(row: Record<string, unknown>): ProfileRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    slug: String(row.slug),
+    token: String(row.token),
+    enabled: Boolean(row.enabled),
+    source_ids: safeJsonParse<string[]>(row.source_ids, []),
+    include_custom_nodes: Boolean(row.include_custom_nodes),
+    include_chains: Boolean(row.include_chains),
+    source_order: safeJsonParse<string[]>(row.source_order, ['chains', 'custom']),
+    auto_sort_mode: (row.auto_sort_mode as AutoSortMode) || 'none',
+    node_order: safeJsonParse<string[]>(row.node_order, []),
+    pinned_keys: safeJsonParse<string[]>(row.pinned_keys, []),
+    excluded_keys: safeJsonParse<string[]>(row.excluded_keys, []),
+    ruleset_ids: safeJsonParse<string[]>(row.ruleset_ids, []),
+    group_ids: safeJsonParse<string[]>(row.group_ids, []),
+    aggregate_userinfo: Boolean(row.aggregate_userinfo),
+    update_interval: Number(row.update_interval || 24),
+    custom_base_yaml: String(row.custom_base_yaml || ''),
+    final_target: String(row.final_target || '🚀 节点选择'),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function insertAuditLog(entry: Omit<AuditLogRecord, 'id' | 'created_at'>): void {
+  getDb()
+    .prepare(`
+      INSERT INTO audit_logs (profile_id, profile_name, format, status, ip, ua, node_count, rule_count, duration_ms, message, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      entry.profile_id,
+      entry.profile_name,
+      entry.format,
+      entry.status,
+      entry.ip,
+      entry.ua,
+      entry.node_count,
+      entry.rule_count,
+      entry.duration_ms,
+      entry.message,
+      Date.now(),
+    );
+
+  // Keep latest 500 audit logs using indexed threshold deletion
+  getDb().exec(`
+    DELETE FROM audit_logs WHERE id <= (
+      SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET 500
+    )
+  `);
+}
+
+export function listAuditLogs(limit = 50): AuditLogRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?')
+    .all(limit) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: Number(r.id),
+    profile_id: String(r.profile_id || ''),
+    profile_name: String(r.profile_name || ''),
+    format: String(r.format || 'mihomo'),
+    status: Number(r.status),
+    ip: String(r.ip || ''),
+    ua: String(r.ua || ''),
+    node_count: Number(r.node_count || 0),
+    rule_count: Number(r.rule_count || 0),
+    duration_ms: Number(r.duration_ms || 0),
+    message: String(r.message || ''),
+    created_at: Number(r.created_at),
+  }));
+}

@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { parseRulesetContent } from '../src/parsers/ruleset.js';
+import { parseSubscriptionContent, parseUserinfoHeader } from '../src/parsers/subscription.js';
+import { parseProxyUri, proxyToUri } from '../src/parsers/uri.js';
+import { applyGithubMirror, assertSafeFetchTarget, isPrivateOrReservedIp } from '../src/services/fetcher.js';
+
+describe('URI & Subscription Parsers', () => {
+  it('parses VLESS Reality URI and round-trips cleanly', () => {
+    const uri =
+      'vless://11111111-2222-3333-4444-555555555555@us.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=pubKey123&sid=abcd&type=tcp#%E7%BE%8E%E5%9B%BD%E8%90%BD%E5%9C%B0';
+    const node = parseProxyUri(uri);
+    assert.ok(node);
+    assert.equal(node.type, 'vless');
+    assert.equal(node.name, '美国落地');
+    assert.equal(node.server, 'us.example.com');
+    assert.equal(node.port, 443);
+    assert.equal(node.flow, 'xtls-rprx-vision');
+    assert.equal(node.servername, 'www.microsoft.com');
+    assert.equal(node['client-fingerprint'], 'chrome');
+    assert.deepEqual(node['reality-opts'], { 'public-key': 'pubKey123', 'short-id': 'abcd' });
+
+    const roundTrip = proxyToUri(node);
+    assert.ok(roundTrip?.startsWith('vless://'));
+    const reparsed = parseProxyUri(roundTrip!);
+    assert.equal(reparsed?.name, '美国落地');
+    assert.deepEqual(reparsed?.['reality-opts'], node['reality-opts']);
+  });
+
+  it('parses Hysteria2, Shadowsocks SIP002, VMess, Trojan, TUIC, AnyTLS', () => {
+    const hy2 = parseProxyUri(
+      'hy2://secretPass@jp.example.com:8443?sni=jp.example.com&obfs=salamander&obfs-password=obfs123&insecure=1#JP-Hy2',
+    );
+    assert.ok(hy2);
+    assert.equal(hy2.type, 'hysteria2');
+    assert.equal(hy2.obfs, 'salamander');
+    assert.equal(hy2['obfs-password'], 'obfs123');
+    assert.equal(hy2['skip-cert-verify'], true);
+
+    const ssUser = Buffer.from('aes-256-gcm:myPass123').toString('base64');
+    const ss = parseProxyUri(`ss://${ssUser}@hk.example.com:8388#HK-SS`);
+    assert.ok(ss);
+    assert.equal(ss.type, 'ss');
+    assert.equal(ss.cipher, 'aes-256-gcm');
+    assert.equal(ss.password, 'myPass123');
+
+    const vmessPayload = Buffer.from(
+      JSON.stringify({
+        v: '2',
+        ps: 'SG-VMess',
+        add: 'sg.example.com',
+        port: '443',
+        id: 'aaaa-bbbb',
+        aid: '0',
+        net: 'ws',
+        path: '/ws',
+        host: 'cdn.example.com',
+        tls: 'tls',
+      }),
+    ).toString('base64');
+    const vmess = parseProxyUri(`vmess://${vmessPayload}`);
+    assert.ok(vmess);
+    assert.equal(vmess.type, 'vmess');
+    assert.equal(vmess.network, 'ws');
+    assert.equal(vmess.tls, true);
+
+    const trojan = parseProxyUri('trojan://trPass@tw.example.com:443?sni=tw.example.com#TW-Trojan');
+    assert.ok(trojan);
+    assert.equal(trojan.type, 'trojan');
+    assert.equal(trojan.sni, 'tw.example.com');
+
+    const tuic = parseProxyUri('tuic://uuid1:pass1@eu.example.com:443?congestion_control=bbr#EU-TUIC');
+    assert.ok(tuic);
+    assert.equal(tuic.type, 'tuic');
+    assert.equal(tuic['congestion-controller'], 'bbr');
+
+    const anytls = parseProxyUri('anytls://pass2@us2.example.com:443?sni=us2.example.com#US-AnyTLS');
+    assert.ok(anytls);
+    assert.equal(anytls.type, 'anytls');
+  });
+
+  it('auto-detects Clash YAML and Base64 subscriptions', () => {
+    const yamlSub = `
+proxies:
+  - name: HK 01
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: pass
+`;
+    const resYaml = parseSubscriptionContent(yamlSub);
+    assert.equal(resYaml.detectedFormat, 'clash-yaml');
+    assert.equal(resYaml.nodes.length, 1);
+
+    const b64 = Buffer.from('trojan://p@2.2.2.2:443#JP01\ntrojan://p@3.3.3.3:443#US01').toString('base64');
+    const resB64 = parseSubscriptionContent(b64);
+    assert.equal(resB64.detectedFormat, 'base64');
+    assert.equal(resB64.nodes.length, 2);
+  });
+
+  it('parses Subscription-Userinfo header', () => {
+    const info = parseUserinfoHeader('upload=1024; download=2048; total=102400; expire=1799999999');
+    assert.deepEqual(info, {
+      upload: 1024,
+      download: 2048,
+      total: 102400,
+      expire: 1799999999,
+    });
+  });
+
+  it('parses classical, domain, and ipcidr rulesets cleanly', () => {
+    const classical = `
+payload:
+  - DOMAIN-SUFFIX,openai.com
+  - IP-CIDR,1.2.3.0/24,no-resolve
+  - DOMAIN-SUFFIX,openai.com
+`;
+    assert.deepEqual(parseRulesetContent(classical, 'classical'), [
+      'DOMAIN-SUFFIX,openai.com',
+      'IP-CIDR,1.2.3.0/24',
+    ]);
+
+    const domains = `
+payload:
+  - '+.qq.com'
+  - 'www.baidu.com'
+`;
+    assert.deepEqual(parseRulesetContent(domains, 'domain'), [
+      'DOMAIN-SUFFIX,qq.com',
+      'DOMAIN,www.baidu.com',
+    ]);
+
+    const cidrs = `
+payload:
+  - '1.0.1.0/24'
+  - '2400::/32'
+  - 'cafe'
+  - '1.2.3.4/33'
+`;
+    assert.deepEqual(parseRulesetContent(cidrs, 'ipcidr'), [
+      'IP-CIDR,1.0.1.0/24',
+      'IP-CIDR6,2400::/32',
+    ]);
+
+    const listText = `
++.example.com
+1.2.3.0/24
+DOMAIN-KEYWORD,claude
+`;
+    assert.deepEqual(parseRulesetContent(listText, 'list'), [
+      'DOMAIN-SUFFIX,example.com',
+      'IP-CIDR,1.2.3.0/24',
+      'DOMAIN-KEYWORD,claude',
+    ]);
+  });
+
+  it('rewrites GitHub URLs for both /gh/ gateway and ghproxy prefixes', () => {
+    const raw = 'https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/OpenAI/OpenAI.yaml';
+    assert.equal(
+      applyGithubMirror(raw, 'https://mirror.example.com/gh/'),
+      'https://mirror.example.com/gh/blackmatrix7/ios_rule_script/raw/master/rule/Clash/OpenAI/OpenAI.yaml',
+    );
+    assert.equal(
+      applyGithubMirror(raw, 'https://ghfast.top/'),
+      `https://ghfast.top/${raw}`,
+    );
+  });
+
+  it('round-trips WireGuard URI and blocks private/metadata SSRF targets', async () => {
+    const wgUri =
+      'wireguard://privKey123@wg.example.com:51820?publickey=pubKey456&address=10.0.0.2/32&mtu=1280#WG-Node';
+    const wg = parseProxyUri(wgUri);
+    assert.ok(wg);
+    assert.equal(wg.type, 'wireguard');
+    const exported = proxyToUri(wg);
+    assert.ok(exported?.startsWith('wireguard://'));
+    const reparsed = parseProxyUri(exported!);
+    assert.equal(reparsed?.['public-key'], 'pubKey456');
+
+    // SSRF IP classification
+    assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
+    assert.equal(isPrivateOrReservedIp('10.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('172.16.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('192.168.1.1'), true);
+    assert.equal(isPrivateOrReservedIp('100.64.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('::1'), true);
+    assert.equal(isPrivateOrReservedIp('::ffff:127.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('fc00::1'), true);
+    assert.equal(isPrivateOrReservedIp('fe80::1'), true);
+    assert.equal(isPrivateOrReservedIp('64:ff9b::127.0.0.1'), true);
+    assert.equal(isPrivateOrReservedIp('2002:7f00:0001::1'), true);
+    assert.equal(isPrivateOrReservedIp('1.1.1.1'), false);
+    assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false);
+
+    // WireGuard without publickey must be rejected
+    assert.equal(parseProxyUri('wireguard://privKey@wg.example.com:51820#NoPub'), null);
+
+    // SSRF target rejection
+    await assert.rejects(() => assertSafeFetchTarget('http://127.0.0.1:8787/api/profiles', false));
+    await assert.rejects(() => assertSafeFetchTarget('http://169.254.169.254/latest/meta-data/', true));
+    await assert.rejects(() => assertSafeFetchTarget('http://localhost/admin', false));
+    await assert.rejects(() => assertSafeFetchTarget('http://[::1]:8080/', false));
+    await assert.doesNotReject(() => assertSafeFetchTarget('https://1.1.1.1/sub', false));
+  });
+});

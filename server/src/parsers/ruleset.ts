@@ -1,0 +1,196 @@
+import net from 'node:net';
+import yaml from 'js-yaml';
+
+export const KNOWN_RULE_TYPES = new Set([
+  'DOMAIN',
+  'DOMAIN-SUFFIX',
+  'DOMAIN-KEYWORD',
+  'DOMAIN-REGEX',
+  'GEOSITE',
+  'IP-CIDR',
+  'IP-CIDR6',
+  'IP-SUFFIX',
+  'IP-ASN',
+  'GEOIP',
+  'SRC-IP-CIDR',
+  'SRC-PORT',
+  'DST-PORT',
+  'IN-PORT',
+  'IN-TYPE',
+  'IN-USER',
+  'IN-NAME',
+  'PROCESS-NAME',
+  'PROCESS-PATH',
+  'PROCESS-NAME-REGEX',
+  'PROCESS-PATH-REGEX',
+  'UID',
+  'NETWORK',
+  'DSCP',
+]);
+
+const IP_RULE_TYPES = new Set(['IP-CIDR', 'IP-CIDR6', 'IP-ASN', 'GEOIP', 'IP-SUFFIX']);
+
+export function isIpRuleType(ruleType: string): boolean {
+  return IP_RULE_TYPES.has(ruleType.toUpperCase());
+}
+
+export function isValidCidr(val: string, expectedVersion?: 4 | 6): boolean {
+  const slashIdx = val.indexOf('/');
+  const ipPart = slashIdx >= 0 ? val.slice(0, slashIdx) : val;
+  const prefixPart = slashIdx >= 0 ? val.slice(slashIdx + 1) : null;
+
+  const ver = net.isIP(ipPart);
+  if (ver === 0) return false;
+  if (expectedVersion && ver !== expectedVersion) return false;
+
+  if (prefixPart !== null) {
+    if (!/^\d{1,3}$/.test(prefixPart)) return false;
+    const prefix = Number(prefixPart);
+    const maxBits = ver === 6 ? 128 : 32;
+    if (prefix < 0 || prefix > maxBits) return false;
+  }
+  return true;
+}
+
+export function validateCustomRuleInput(
+  ruleType: string,
+  payload: string,
+  target: string,
+): string | null {
+  const t = ruleType.trim().toUpperCase();
+  if (!KNOWN_RULE_TYPES.has(t)) {
+    return `不支持的规则类型: ${t}`;
+  }
+  if (!payload || /[\r\n]/.test(payload)) {
+    return '规则匹配内容不能为空或包含换行符';
+  }
+  if (
+    t !== 'DOMAIN-REGEX' &&
+    t !== 'PROCESS-NAME-REGEX' &&
+    t !== 'PROCESS-PATH-REGEX' &&
+    payload.includes(',')
+  ) {
+    return '规则匹配内容不能包含逗号';
+  }
+  if (t === 'IP-CIDR' && !isValidCidr(payload, 4)) {
+    return `无效的 IPv4 CIDR: ${payload}`;
+  }
+  if (t === 'IP-CIDR6' && !isValidCidr(payload, 6)) {
+    return `无效的 IPv6 CIDR: ${payload}`;
+  }
+  if (!target || /[\r\n,]/.test(target)) {
+    return '策略目标不能为空或包含逗号/换行符';
+  }
+  return null;
+}
+
+/**
+ * Normalize a single rule entry from classical/domain/ipcidr/list format into a target-free rule prefix:
+ * e.g. "DOMAIN-SUFFIX,openai.com" or "IP-CIDR,1.2.3.0/24"
+ */
+export function normalizeRuleEntry(
+  rawLine: string,
+  format: 'auto' | 'classical' | 'domain' | 'ipcidr' | 'list',
+): string | null {
+  const line = rawLine.trim().replace(/^['"]|['"]$/g, '').trim();
+  if (!line || line.startsWith('#') || line.startsWith('//') || line.startsWith(';')) {
+    return null;
+  }
+
+  // Already typed rule? e.g. DOMAIN-SUFFIX,example.com or IP-CIDR,1.1.1.0/24,no-resolve
+  const commaParts = line.split(',').map((s) => s.trim());
+  const firstUpper = commaParts[0].toUpperCase();
+  if (commaParts.length >= 2 && KNOWN_RULE_TYPES.has(firstUpper)) {
+    const payload = commaParts[1];
+    if (!payload || /[\r\n]/.test(payload)) return null;
+    if (firstUpper === 'IP-CIDR' && !isValidCidr(payload, 4)) return null;
+    if (firstUpper === 'IP-CIDR6' && !isValidCidr(payload, 6)) return null;
+    return `${firstUpper},${payload}`;
+  }
+
+  // IP CIDR rules (using strict net.isIP + prefix bit validation)
+  if (format === 'ipcidr' || format === 'auto' || format === 'list') {
+    if (isValidCidr(line)) {
+      const slash = line.indexOf('/');
+      const ipPart = slash >= 0 ? line.slice(0, slash) : line;
+      const isV6 = net.isIP(ipPart) === 6;
+      const cidr = slash >= 0 ? line : isV6 ? `${line}/128` : `${line}/32`;
+      return `${isV6 ? 'IP-CIDR6' : 'IP-CIDR'},${cidr}`;
+    }
+  }
+
+  // Domain-style rules (e.g. Loyalsoldier direct.txt or plain .list files)
+  if (format === 'domain' || format === 'auto' || format === 'list') {
+    if (line.startsWith('+.')) {
+      const domain = line.slice(2);
+      if (/^[a-zA-Z0-9._-]+$/.test(domain) && domain.includes('.')) {
+        return `DOMAIN-SUFFIX,${domain}`;
+      }
+      return null;
+    }
+    if (line.startsWith('.')) {
+      const domain = line.slice(1);
+      if (/^[a-zA-Z0-9._-]+$/.test(domain) && domain.includes('.')) {
+        return `DOMAIN-SUFFIX,${domain}`;
+      }
+      return null;
+    }
+    if (line.startsWith('*.')) {
+      const domain = line.slice(2);
+      if (/^[a-zA-Z0-9._-]+$/.test(domain) && domain.includes('.')) {
+        return `DOMAIN-SUFFIX,${domain}`;
+      }
+      return null;
+    }
+    if (/^[a-zA-Z0-9._-]+$/.test(line) && line.includes('.')) {
+      return `DOMAIN,${line}`;
+    }
+  }
+
+  return null;
+}
+
+export function parseRulesetContent(
+  rawText: string,
+  format: 'auto' | 'classical' | 'domain' | 'ipcidr' | 'list' = 'auto',
+): string[] {
+  const text = rawText.replace(/^\uFEFF/, '').trim();
+  if (!text) return [];
+
+  let entries: string[] = [];
+
+  if (/^\s*payload\s*:/m.test(text)) {
+    try {
+      const parsed = yaml.load(text);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as Record<string, unknown>).payload)
+      ) {
+        entries = (parsed as { payload: unknown[] }).payload.filter(
+          (x): x is string => typeof x === 'string',
+        );
+      }
+    } catch {
+      // Fallback to line-by-line parsing below
+    }
+  }
+
+  if (entries.length === 0) {
+    entries = text
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*-\s*/, '').trim())
+      .filter((line) => line && !line.startsWith('payload:'));
+  }
+
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of entries) {
+    const rule = normalizeRuleEntry(item, format);
+    if (rule && !seen.has(rule)) {
+      seen.add(rule);
+      normalized.push(rule);
+    }
+  }
+  return normalized;
+}

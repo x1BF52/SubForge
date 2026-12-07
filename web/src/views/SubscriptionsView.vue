@@ -1,0 +1,459 @@
+<script setup lang="ts">
+import { inject, onMounted, ref } from 'vue';
+import { Eye, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { api, formatBytes, formatExpire, formatTime } from '../api';
+import Badge from '../components/Badge.vue';
+import Modal from '../components/Modal.vue';
+import type { SubscriptionItem } from '../types';
+
+const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => void>('notify')!;
+
+const items = ref<SubscriptionItem[]>([]);
+const defaultExcludeRegex = ref('');
+const loading = ref(false);
+const syncingId = ref<string | null>(null);
+const syncingAll = ref(false);
+
+const editModalOpen = ref(false);
+const editingId = ref<string | null>(null);
+const saving = ref(false);
+
+const form = ref({
+  name: '',
+  url: '',
+  enabled: true,
+  user_agent: 'clash-verge/v2.2.3',
+  fetch_proxy: '',
+  prefix: '',
+  include_regex: '',
+  exclude_regex: '',
+  rename_rules: [] as { pattern: string; replacement: string }[],
+  udp_override: 'inherit' as 'inherit' | 'true' | 'false',
+  skip_cert_override: 'inherit' as 'inherit' | 'true' | 'false',
+  syncNow: true,
+});
+
+const previewOpen = ref(false);
+const previewTitle = ref('');
+const previewData = ref<{
+  rawCount: number;
+  filteredCount: number;
+  protocolCounts: Record<string, number>;
+  nodes: { originalName: string; name: string; type: string; server: string; port: number }[];
+} | null>(null);
+
+async function load() {
+  loading.value = true;
+  try {
+    const res = await api<{ items: SubscriptionItem[]; defaultExcludeRegex: string }>(
+      '/api/subscriptions',
+    );
+    items.value = res.items;
+    defaultExcludeRegex.value = res.defaultExcludeRegex;
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '加载失败', 'error');
+  } finally {
+    loading.value = false;
+  }
+}
+
+function onNameBlur() {
+  if (!editingId.value && !form.value.prefix && form.value.name.trim()) {
+    form.value.prefix = `[${form.value.name.trim()}] `;
+  }
+}
+
+function openCreate() {
+  editingId.value = null;
+  form.value = {
+    name: '',
+    url: '',
+    enabled: true,
+    user_agent: 'clash-verge/v2.2.3',
+    fetch_proxy: '',
+    prefix: '',
+    include_regex: '',
+    exclude_regex: defaultExcludeRegex.value,
+    rename_rules: [],
+    udp_override: 'inherit',
+    skip_cert_override: 'inherit',
+    syncNow: true,
+  };
+  editModalOpen.value = true;
+}
+
+function openEdit(item: SubscriptionItem) {
+  editingId.value = item.id;
+  form.value = {
+    name: item.name,
+    url: item.url,
+    enabled: item.enabled,
+    user_agent: item.user_agent,
+    fetch_proxy: item.fetch_proxy,
+    prefix: item.prefix,
+    include_regex: item.include_regex,
+    exclude_regex: item.exclude_regex,
+    rename_rules: item.rename_rules.map((r) => ({ pattern: r.pattern, replacement: r.replacement })),
+    udp_override: item.udp_override,
+    skip_cert_override: item.skip_cert_override,
+    syncNow: false,
+  };
+  editModalOpen.value = true;
+}
+
+function addRenameRule() {
+  form.value.rename_rules.push({ pattern: '', replacement: '' });
+}
+
+function removeRenameRule(idx: number) {
+  form.value.rename_rules.splice(idx, 1);
+}
+
+async function save() {
+  saving.value = true;
+  try {
+    const payload = {
+      name: form.value.name,
+      url: form.value.url,
+      enabled: form.value.enabled,
+      user_agent: form.value.user_agent,
+      fetch_proxy: form.value.fetch_proxy,
+      prefix: form.value.prefix,
+      include_regex: form.value.include_regex,
+      exclude_regex: form.value.exclude_regex,
+      rename_rules: form.value.rename_rules.filter((r) => r.pattern.trim().length > 0),
+      udp_override: form.value.udp_override,
+      skip_cert_override: form.value.skip_cert_override,
+      syncNow: form.value.syncNow,
+    };
+
+    if (editingId.value) {
+      await api(`/api/subscriptions/${editingId.value}`, { method: 'PUT', body: payload });
+      notify('机场配置已更新');
+    } else {
+      const res = await api<{ sync?: { ok: boolean; nodeCount: number; error?: string } }>(
+        '/api/subscriptions',
+        { method: 'POST', body: payload },
+      );
+      if (res.sync) {
+        if (res.sync.ok) notify(`已添加并抓取到 ${res.sync.nodeCount} 个节点`);
+        else notify(`已添加，但首次抓取失败：${res.sync.error}`, 'error');
+      } else {
+        notify('已添加机场订阅');
+      }
+    }
+    editModalOpen.value = false;
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '保存失败', 'error');
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function syncOne(item: SubscriptionItem) {
+  syncingId.value = item.id;
+  try {
+    const res = await api<{ ok: boolean; nodeCount: number; detectedFormat?: string; error?: string }>(
+      `/api/subscriptions/${item.id}/sync`,
+      { method: 'POST' },
+    );
+    if (res.ok) {
+      notify(`${item.name} 同步成功：${res.nodeCount} 个节点 (${res.detectedFormat})`);
+    } else {
+      notify(`${item.name} 同步失败（已保留缓存）：${res.error}`, 'error');
+    }
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '同步失败', 'error');
+  } finally {
+    syncingId.value = null;
+  }
+}
+
+async function syncAll() {
+  syncingAll.value = true;
+  try {
+    const res = await api<{ results: { ok: boolean }[] }>('/api/subscriptions/sync-all', {
+      method: 'POST',
+    });
+    const ok = res.results.filter((r) => r.ok).length;
+    notify(`批量同步完成：${ok}/${res.results.length} 成功`);
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '批量同步失败', 'error');
+  } finally {
+    syncingAll.value = false;
+  }
+}
+
+async function remove(item: SubscriptionItem) {
+  if (!confirm(`确定删除机场订阅「${item.name}」？`)) return;
+  try {
+    await api(`/api/subscriptions/${item.id}`, { method: 'DELETE' });
+    notify('已删除');
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '删除失败', 'error');
+  }
+}
+
+async function openPreview(item: SubscriptionItem) {
+  previewTitle.value = `${item.name} · 清洗后节点预览`;
+  previewOpen.value = true;
+  previewData.value = null;
+  try {
+    previewData.value = await api(`/api/subscriptions/${item.id}/nodes`);
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '预览失败', 'error');
+  }
+}
+
+onMounted(load);
+</script>
+
+<template>
+  <div class="space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="text-lg font-semibold text-slate-900">机场订阅</h2>
+        <p class="text-xs text-slate-500">支持自动识别 Clash YAML / Base64 / 明文节点链接，自动剔除原规则并做缓存兜底。</p>
+      </div>
+      <div class="flex gap-2">
+        <button type="button" class="btn btn-secondary btn-sm" :disabled="syncingAll" @click="syncAll">
+          <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingAll }" />
+          全部同步
+        </button>
+        <button type="button" class="btn btn-primary btn-sm" @click="openCreate">
+          <Plus class="h-4 w-4" />
+          添加机场
+        </button>
+      </div>
+    </div>
+
+    <div v-if="loading && items.length === 0" class="card p-8 text-center text-sm text-slate-400">
+      加载中...
+    </div>
+
+    <div v-else-if="items.length === 0" class="card p-10 text-center">
+      <p class="text-sm text-slate-500">还没有添加任何机场订阅</p>
+      <button type="button" class="btn btn-primary btn-sm mt-3" @click="openCreate">
+        <Plus class="h-4 w-4" />
+        添加第一个机场
+      </button>
+    </div>
+
+    <div v-else class="grid gap-3">
+      <div v-for="item in items" :key="item.id" class="card p-4">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-semibold text-sm text-slate-900">{{ item.name }}</span>
+              <Badge v-if="!item.enabled" tone="neutral">已停用</Badge>
+              <Badge v-else-if="item.last_status === 'ok'" tone="green">同步正常</Badge>
+              <Badge v-else-if="item.last_status === 'error'" tone="red">拉取失败</Badge>
+              <Badge v-else tone="amber">待同步</Badge>
+              <Badge v-if="item.prefix" tone="blue">前缀: {{ item.prefix }}</Badge>
+            </div>
+            <div class="truncate font-mono text-xs text-slate-400" :title="item.url">{{ item.url }}</div>
+            <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 pt-1">
+              <span>节点：<strong>{{ item.filtered_node_count ?? item.raw_node_count }}</strong> / 原始 {{ item.raw_node_count }}</span>
+              <span v-if="item.userinfo.total">
+                流量：{{ formatBytes((item.userinfo.upload || 0) + (item.userinfo.download || 0)) }} / {{ formatBytes(item.userinfo.total) }}
+              </span>
+              <span v-if="item.userinfo.expire">到期：{{ formatExpire(item.userinfo.expire) }}</span>
+              <span>上次同步：{{ formatTime(item.last_sync_at) }}</span>
+            </div>
+            <div v-if="item.last_error" class="text-xs text-rose-600 pt-0.5">
+              错误：{{ item.last_error }}
+            </div>
+          </div>
+
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="syncingId === item.id"
+              @click="syncOne(item)"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingId === item.id }" />
+              同步
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="openPreview(item)">
+              <Eye class="h-3.5 w-3.5" />
+              节点
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="openEdit(item)">
+              <Pencil class="h-3.5 w-3.5" />
+            </button>
+            <button type="button" class="btn btn-danger btn-sm" @click="remove(item)">
+              <Trash2 class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Edit Modal -->
+    <Modal
+      :open="editModalOpen"
+      :title="editingId ? '编辑机场订阅' : '添加机场订阅'"
+      max-width="max-w-2xl"
+      @close="editModalOpen = false"
+    >
+      <div class="space-y-4">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">机场名称 *</label>
+            <input
+              v-model="form.name"
+              type="text"
+              class="input"
+              placeholder="例如：机场A"
+              @blur="onNameBlur"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">节点名称前缀</label>
+            <input v-model="form.prefix" type="text" class="input" placeholder="例如：[机场A] （留空不加前缀）" />
+          </div>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-700">订阅链接 (URL) *</label>
+          <input v-model="form.url" type="url" class="input font-mono text-xs" placeholder="https://..." />
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">抓取 User-Agent</label>
+            <input v-model="form.user_agent" type="text" class="input font-mono text-xs" />
+            <p class="mt-1 text-[11px] text-slate-400">建议 clash-verge/v2.2.3 或 clash.meta，确保下发 VLESS/Hy2</p>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">独立抓取代理（可选）</label>
+            <input
+              v-model="form.fetch_proxy"
+              type="text"
+              class="input font-mono text-xs"
+              placeholder="留空则使用全局代理，如 http://127.0.0.1:7890"
+            />
+          </div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">包含节点正则（留空不限）</label>
+            <input v-model="form.include_regex" type="text" class="input font-mono text-xs" placeholder="例如：港|日|新|美" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">排除垃圾节点正则</label>
+            <input v-model="form.exclude_regex" type="text" class="input font-mono text-xs" />
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="flex items-center justify-between">
+            <label class="text-xs font-medium text-slate-700">批量正则重命名规则</label>
+            <button type="button" class="btn btn-secondary btn-sm" @click="addRenameRule">
+              <Plus class="h-3 w-3" />
+              添加规则
+            </button>
+          </div>
+          <div v-if="form.rename_rules.length === 0" class="text-[11px] text-slate-400">
+            未配置重命名规则（可选，如去除倍率/地区英文转中文）
+          </div>
+          <div v-for="(rule, idx) in form.rename_rules" :key="idx" class="flex items-center gap-2">
+            <input
+              v-model="rule.pattern"
+              type="text"
+              class="input font-mono text-xs"
+              placeholder="匹配正则，如 Hong Kong"
+            />
+            <span class="text-xs text-slate-400 shrink-0">→</span>
+            <input
+              v-model="rule.replacement"
+              type="text"
+              class="input text-xs"
+              placeholder="替换为（留空表示删除）"
+            />
+            <button type="button" class="btn btn-danger btn-sm shrink-0" @click="removeRenameRule(idx)">
+              <Trash2 class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">UDP 覆写</label>
+            <select v-model="form.udp_override" class="select w-full">
+              <option value="inherit">保持原样</option>
+              <option value="true">强制开启 (udp: true)</option>
+              <option value="false">强制关闭 (udp: false)</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">跳过证书校验 (skip-cert-verify)</label>
+            <select v-model="form.skip_cert_override" class="select w-full">
+              <option value="inherit">保持原样</option>
+              <option value="true">强制开启</option>
+              <option value="false">强制关闭</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-5 pt-1">
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="form.enabled" type="checkbox" class="rounded border-slate-300" />
+            启用此订阅
+          </label>
+          <label v-if="!editingId" class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="form.syncNow" type="checkbox" class="rounded border-slate-300" />
+            保存后立即拉取节点
+          </label>
+        </div>
+      </div>
+
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="editModalOpen = false">取消</button>
+        <button type="button" class="btn btn-primary" :disabled="saving" @click="save">
+          {{ saving ? '保存中...' : '保存' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Node Preview Modal -->
+    <Modal :open="previewOpen" :title="previewTitle" max-width="max-w-3xl" @close="previewOpen = false">
+      <div v-if="!previewData" class="py-8 text-center text-sm text-slate-400">加载中...</div>
+      <div v-else class="space-y-4">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <Badge tone="blue">保留 {{ previewData.filteredCount }} / 原始 {{ previewData.rawCount }}</Badge>
+          <Badge v-for="(cnt, proto) in previewData.protocolCounts" :key="proto" tone="neutral">
+            {{ proto }}: {{ cnt }}
+          </Badge>
+        </div>
+
+        <div class="max-h-[55vh] overflow-y-auto rounded-lg border border-slate-200">
+          <table class="w-full text-left text-xs">
+            <thead class="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
+              <tr>
+                <th class="px-3 py-2 font-medium">#</th>
+                <th class="px-3 py-2 font-medium">清洗后名称</th>
+                <th class="px-3 py-2 font-medium">协议</th>
+                <th class="px-3 py-2 font-medium">服务器</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="(n, idx) in previewData.nodes" :key="idx">
+                <td class="px-3 py-2 text-slate-400">{{ idx + 1 }}</td>
+                <td class="px-3 py-2 font-medium text-slate-800">{{ n.name }}</td>
+                <td class="px-3 py-2"><Badge tone="neutral">{{ n.type }}</Badge></td>
+                <td class="px-3 py-2 font-mono text-slate-500">{{ n.server }}:{{ n.port }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </Modal>
+  </div>
+</template>

@@ -1,0 +1,519 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import yaml from 'js-yaml';
+import { DEFAULT_BASE_TEMPLATE_YAML } from '../src/db/defaults.js';
+import { composeProfile, type ComposeContextData } from '../src/services/composer.js';
+import type { ProfileRecord } from '../src/types.js';
+
+function makeContext(): ComposeContextData {
+  const now = Date.now();
+  return {
+    defaultBaseYaml: DEFAULT_BASE_TEMPLATE_YAML,
+    subscriptions: [
+      {
+        id: 'sub_a',
+        name: '机场A',
+        url: 'https://a.example/sub',
+        enabled: true,
+        user_agent: 'clash-verge',
+        fetch_proxy: '',
+        prefix: '[A] ',
+        include_regex: '',
+        exclude_regex: '剩余流量|过期',
+        rename_rules: [],
+        udp_override: 'true',
+        skip_cert_override: 'inherit',
+        cached_nodes: [
+          { name: '剩余流量 100GB', type: 'ss', server: '0.0.0.0', port: 1 },
+          { name: 'US 10', type: 'trojan', server: 'us10.a', port: 443, password: 'p' },
+          { name: 'HK 2', type: 'trojan', server: 'hk2.a', port: 443, password: 'p' },
+          { name: 'HK 10', type: 'trojan', server: 'hk10.a', port: 443, password: 'p' },
+        ],
+        raw_node_count: 4,
+        userinfo: { upload: 100, download: 200, total: 1000, expire: 1800000000 },
+        last_sync_at: now,
+        last_status: 'ok',
+        last_error: '',
+        sort_order: 0,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    customNodes: [
+      {
+        id: 'node_us',
+        name: '自建美国落地',
+        enabled: true,
+        proxy: { name: '自建美国落地', type: 'vless', server: '1.2.3.4', port: 443, uuid: 'u1' },
+        source_uri: '',
+        dialer_proxy: '',
+        tags: [],
+        sort_order: 0,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    chains: [
+      {
+        id: 'chain_1',
+        name: '🔗 链式美国',
+        enabled: true,
+        landing_key: 'custom:node_us',
+        dialer_proxy: '🇭🇰 香港节点',
+        override_json: {},
+        sort_order: 0,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    rulesets: [
+      {
+        id: 'rs_ai',
+        name: 'OpenAI',
+        url: 'https://example.com/openai.yaml',
+        target: '🤖 AI 服务',
+        format: 'classical',
+        enabled: true,
+        use_mirror: true,
+        fetch_proxy: '',
+        no_resolve: true,
+        cached_rules: ['DOMAIN-SUFFIX,openai.com', 'IP-CIDR,1.1.1.0/24'],
+        rule_count: 2,
+        last_sync_at: now,
+        last_status: 'ok',
+        last_error: '',
+        sort_order: 0,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    customRules: [
+      {
+        id: 'cr_1',
+        rule_type: 'DOMAIN-SUFFIX',
+        payload: 'openai.com',
+        target: 'DIRECT',
+        no_resolve: false,
+        comment: '置顶覆盖',
+        enabled: true,
+        sort_order: 0,
+        created_at: now,
+      },
+    ],
+    proxyGroups: [
+      {
+        id: 'g_main',
+        name: '🚀 节点选择',
+        type: 'select',
+        include_sources: [],
+        filter_regex: '',
+        exclude_regex: '',
+        static_proxies: ['🇭🇰 香港节点', '🇹🇼 台湾节点', 'DIRECT'],
+        include_all_proxies: true,
+        url: 'https://www.gstatic.com/generate_204',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 0,
+        created_at: now,
+      },
+      {
+        id: 'g_ai',
+        name: '🤖 AI 服务',
+        type: 'select',
+        include_sources: ['chains'],
+        filter_regex: '',
+        exclude_regex: '',
+        static_proxies: ['🚀 节点选择'],
+        include_all_proxies: true,
+        url: 'https://www.gstatic.com/generate_204',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 1,
+        created_at: now,
+      },
+      {
+        id: 'g_hk',
+        name: '🇭🇰 香港节点',
+        type: 'url-test',
+        include_sources: [],
+        filter_regex: 'HK|香港',
+        exclude_regex: '',
+        static_proxies: [],
+        include_all_proxies: true,
+        url: 'https://www.gstatic.com/generate_204',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 2,
+        created_at: now,
+      },
+      {
+        id: 'g_tw',
+        name: '🇹🇼 台湾节点',
+        type: 'url-test',
+        include_sources: [],
+        filter_regex: 'TW|台湾',
+        exclude_regex: '',
+        static_proxies: [],
+        include_all_proxies: true,
+        url: 'https://www.gstatic.com/generate_204',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 3,
+        created_at: now,
+      },
+    ],
+  };
+}
+
+describe('Mihomo Composer Engine', () => {
+  it('filters garbage, clones chain proxy, sorts naturally, strips empty groups, and inlines deduplicated rules', () => {
+    const profile: ProfileRecord = {
+      id: 'p1',
+      name: '主力',
+      slug: 'main',
+      token: 'tok',
+      enabled: true,
+      source_ids: [],
+      include_custom_nodes: true,
+      include_chains: true,
+      source_order: ['chains', 'custom', 'sub_a'],
+      auto_sort_mode: 'region_natural',
+      node_order: [],
+      pinned_keys: [],
+      excluded_keys: [],
+      ruleset_ids: [],
+      group_ids: [],
+      aggregate_userinfo: true,
+      update_interval: 24,
+      custom_base_yaml: '',
+      final_target: '🚀 节点选择',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+
+    const result = composeProfile(profile, makeContext());
+    assert.equal(result.issues.length, 0);
+
+    // Check order: chains -> custom -> sub_a (HK 2 before HK 10, HK before US)
+    const names = result.activeNodes.map((n) => n.proxy.name);
+    assert.deepEqual(names, ['🔗 链式美国', '自建美国落地', '[A] HK 2', '[A] HK 10', '[A] US 10']);
+
+    // Verify parsed YAML validity
+    const parsed = yaml.load(result.yaml) as {
+      proxies: Record<string, unknown>[];
+      'proxy-groups': { name: string; proxies: string[] }[];
+      rules: string[];
+    };
+
+    // Chain proxy keeps dialer-proxy and original custom node stays direct
+    const chainNode = parsed.proxies.find((p) => p.name === '🔗 链式美国');
+    assert.equal(chainNode?.['dialer-proxy'], '🇭🇰 香港节点');
+    const origNode = parsed.proxies.find((p) => p.name === '自建美国落地');
+    assert.equal(origNode?.['dialer-proxy'], undefined);
+
+    // Empty TW group is omitted and stripped from main group references
+    const groupNames = parsed['proxy-groups'].map((g) => g.name);
+    assert.ok(!groupNames.includes('🇹🇼 台湾节点'));
+    const mainGroup = parsed['proxy-groups'].find((g) => g.name === '🚀 节点选择')!;
+    assert.ok(!mainGroup.proxies.includes('🇹🇼 台湾节点'));
+
+    // Top custom rule overrides ruleset duplicate for openai.com, and IP-CIDR gets no-resolve
+    assert.deepEqual(parsed.rules, [
+      'DOMAIN-SUFFIX,openai.com,DIRECT',
+      'IP-CIDR,1.1.1.0/24,🤖 AI 服务,no-resolve',
+      'MATCH,🚀 节点选择',
+    ]);
+  });
+
+  it('respects manual node_order, pinned_keys, and excluded_keys while appending newcomers', () => {
+    const profile: ProfileRecord = {
+      id: 'p2',
+      name: '手动序',
+      slug: 'manual',
+      token: 'tok2',
+      enabled: true,
+      source_ids: [],
+      include_custom_nodes: true,
+      include_chains: true,
+      source_order: ['chains', 'custom', 'sub_a'],
+      auto_sort_mode: 'region_natural',
+      node_order: ['sub:sub_a:US 10', 'sub:sub_a:HK 10'],
+      pinned_keys: ['custom:node_us'],
+      excluded_keys: ['sub:sub_a:HK 2'],
+      ruleset_ids: [],
+      group_ids: [],
+      aggregate_userinfo: true,
+      update_interval: 24,
+      custom_base_yaml: '',
+      final_target: '🚀 节点选择',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+
+    const result = composeProfile(profile, makeContext());
+    const activeNames = result.activeNodes.map((n) => n.proxy.name);
+    // Pinned first, then manual order (US 10, HK 10), then newcomers (chain_1); HK 2 excluded
+    assert.deepEqual(activeNames, ['自建美国落地', '[A] US 10', '[A] HK 10', '🔗 链式美国']);
+  });
+
+  it('breaks proxy-group cycles, prevents chain self-loop, and strips broken dialer-proxy', () => {
+    const ctx = makeContext();
+    // Add cyclic groups A <-> B
+    ctx.proxyGroups.push(
+      {
+        id: 'g_cyc_a',
+        name: '组A',
+        type: 'select',
+        include_sources: [],
+        filter_regex: '',
+        exclude_regex: '',
+        static_proxies: ['组B'],
+        include_all_proxies: false,
+        url: '',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 10,
+        created_at: Date.now(),
+      },
+      {
+        id: 'g_cyc_b',
+        name: '组B',
+        type: 'select',
+        include_sources: [],
+        filter_regex: '',
+        exclude_regex: '',
+        static_proxies: ['组A'],
+        include_all_proxies: false,
+        url: '',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 11,
+        created_at: Date.now(),
+      },
+    );
+    // Add chain with invalid dialer-proxy
+    ctx.chains.push({
+      id: 'chain_broken',
+      name: '🔗 失效链式',
+      enabled: true,
+      landing_key: 'custom:node_us',
+      dialer_proxy: '不存在的组',
+      override_json: {},
+      sort_order: 2,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    // Also add chain whose name matches HK regex while dialing HK group -> must NOT appear inside HK group
+    ctx.chains.push({
+      id: 'chain_hk_loop',
+      name: '🔗 HK 链式防环',
+      enabled: true,
+      landing_key: 'custom:node_us',
+      dialer_proxy: '🇭🇰 香港节点',
+      override_json: {},
+      sort_order: 3,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+
+    const profile: ProfileRecord = {
+      id: 'p3',
+      name: '安全测试',
+      slug: 'safe',
+      token: 'tok3',
+      enabled: true,
+      source_ids: [],
+      include_custom_nodes: true,
+      include_chains: true,
+      source_order: ['chains', 'custom', 'sub_a'],
+      auto_sort_mode: 'none',
+      node_order: [],
+      pinned_keys: [],
+      excluded_keys: [],
+      ruleset_ids: [],
+      group_ids: [],
+      aggregate_userinfo: false,
+      update_interval: 24,
+      custom_base_yaml: '',
+      final_target: '🚀 节点选择',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+
+    const result = composeProfile(profile, ctx);
+    const parsed = yaml.load(result.yaml) as {
+      proxies: Record<string, unknown>[];
+      'proxy-groups': { name: string; proxies: string[] }[];
+    };
+
+    // Broken dialer-proxy was stripped so Mihomo won't fail to load
+    const broken = parsed.proxies.find((p) => p.name === '🔗 失效链式');
+    assert.ok(broken);
+    assert.equal(broken['dialer-proxy'], undefined);
+
+    // HK group must NOT contain the chain node that dials HK group
+    const hkGroup = parsed['proxy-groups'].find((g) => g.name === '🇭🇰 香港节点')!;
+    assert.ok(!hkGroup.proxies.includes('🔗 HK 链式防环'));
+
+    // Cycle A <-> B was broken
+    const groupB = parsed['proxy-groups'].find((g) => g.name === '组B')!;
+    assert.ok(!groupB.proxies.includes('组A'));
+    assert.ok(result.issues.some((i) => i.message.includes('循环引用')));
+  });
+
+  it('breaks indirect group -> chain -> group cycle and avoids proxy/group name collision', () => {
+    const ctx = makeContext();
+    // Create indirect cycle: G1 -> chain_in_g1 -> G2 -> chain_in_g2 -> G1
+    ctx.proxyGroups.push(
+      {
+        id: 'g_ind_1',
+        name: '间接组1',
+        type: 'select',
+        include_sources: ['chains'],
+        filter_regex: '链1',
+        exclude_regex: '',
+        static_proxies: [],
+        include_all_proxies: true,
+        url: '',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 20,
+        created_at: Date.now(),
+      },
+      {
+        id: 'g_ind_2',
+        name: '间接组2',
+        type: 'select',
+        include_sources: ['chains'],
+        filter_regex: '链2',
+        exclude_regex: '',
+        static_proxies: [],
+        include_all_proxies: true,
+        url: '',
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        strategy: 'consistent-hashing',
+        enabled: true,
+        sort_order: 21,
+        created_at: Date.now(),
+      },
+    );
+    ctx.chains.push(
+      {
+        id: 'ch_ind_1',
+        name: '链1',
+        enabled: true,
+        landing_key: 'custom:node_us',
+        dialer_proxy: '间接组2',
+        override_json: {},
+        sort_order: 20,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+      {
+        id: 'ch_ind_2',
+        name: '链2',
+        enabled: true,
+        landing_key: 'custom:node_us',
+        dialer_proxy: '间接组1',
+        override_json: {},
+        sort_order: 21,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+      },
+    );
+    // Add custom node colliding with existing group name "🚀 节点选择"
+    ctx.customNodes.push({
+      id: 'node_collide',
+      name: '🚀 节点选择',
+      enabled: true,
+      proxy: { name: '🚀 节点选择', type: 'trojan', server: 'c.example', port: 443, password: 'p' },
+      source_uri: '',
+      dialer_proxy: '',
+      tags: [],
+      sort_order: 22,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+
+    const profile: ProfileRecord = {
+      id: 'p4',
+      name: '间接环与命名冲突',
+      slug: 'ind',
+      token: 'tok4',
+      enabled: true,
+      source_ids: [],
+      include_custom_nodes: true,
+      include_chains: true,
+      source_order: ['chains', 'custom', 'sub_a'],
+      auto_sort_mode: 'none',
+      node_order: [],
+      pinned_keys: [],
+      excluded_keys: [],
+      ruleset_ids: [],
+      group_ids: [],
+      aggregate_userinfo: false,
+      update_interval: 24,
+      custom_base_yaml: '',
+      final_target: '🚀 节点选择',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+
+    const result = composeProfile(profile, ctx);
+    const parsed = yaml.load(result.yaml) as {
+      proxies: Record<string, unknown>[];
+      'proxy-groups': { name: string; proxies: string[] }[];
+    };
+
+    // Colliding proxy name must have been suffixed so it doesn't shadow proxy-group
+    assert.ok(!parsed.proxies.some((p) => p.name === '🚀 节点选择'));
+    assert.ok(parsed.proxies.some((p) => p.name === '🚀 节点选择 (2)'));
+
+    // Verify the resulting combined (group + dialer-proxy) graph is completely acyclic!
+    const edges = new Map<string, string[]>();
+    for (const g of parsed['proxy-groups']) edges.set(g.name, g.proxies);
+    for (const p of parsed.proxies) {
+      if (typeof p['dialer-proxy'] === 'string') {
+        edges.set(String(p.name), [p['dialer-proxy']]);
+      }
+    }
+    const vis = new Map<string, number>();
+    const hasCycle = (u: string): boolean => {
+      vis.set(u, 1);
+      for (const v of edges.get(u) || []) {
+        if (!edges.has(v)) continue;
+        if (vis.get(v) === 1) return true;
+        if (!vis.get(v) && hasCycle(v)) return true;
+      }
+      vis.set(u, 2);
+      return false;
+    };
+    for (const node of edges.keys()) {
+      if (!vis.get(node)) assert.equal(hasCycle(node), false, `Cycle remained at ${node}`);
+    }
+    assert.ok(result.issues.some((i) => i.message.includes('循环引用')));
+  });
+});

@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { before, describe, it } from 'node:test';
+import { ensureSetupToken } from '../src/auth/auth.js';
+import { initDatabase } from '../src/db/index.js';
+import { createApp } from '../src/index.js';
+
+describe('Auth & API Integration', () => {
+  let app: ReturnType<typeof createApp>;
+
+  before(() => {
+    initDatabase(':memory:');
+    app = createApp();
+  });
+
+  it('requires setup, authenticates via HttpOnly cookie, and serves token-protected subscription', async () => {
+    // 1. Auth status before setup
+    let res = await app.request('/api/auth/status');
+    assert.equal(res.status, 200);
+    let body = (await res.json()) as { configured: boolean; authenticated: boolean };
+    assert.equal(body.configured, false);
+    assert.equal(body.authenticated, false);
+
+    // 2. Protected route rejected without session
+    res = await app.request('/api/profiles');
+    assert.equal(res.status, 401);
+
+    // 3a. Setup without valid setupToken is rejected (prevents public takeover)
+    res = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupToken: 'wrong-token', password: 'test-password-123' }),
+    });
+    assert.equal(res.status, 403);
+
+    // 3b. Setup with valid one-time setupToken succeeds
+    const setupToken = ensureSetupToken();
+    res = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ setupToken, password: 'test-password-123' }),
+    });
+    assert.equal(res.status, 200);
+    const setCookieHeader = res.headers.get('set-cookie') || '';
+    assert.ok(setCookieHeader.includes('subforge_session='));
+    assert.ok(setCookieHeader.includes('HttpOnly'));
+    const cookiePair = setCookieHeader.split(';')[0];
+
+    // 4. Import a custom node
+    res = await app.request('/api/nodes/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        content: 'trojan://pass123@us.example.com:443?sni=us.example.com#US-Direct',
+      }),
+    });
+    assert.equal(res.status, 201);
+
+    // 5. Fetch default profile token
+    res = await app.request('/api/profiles', { headers: { Cookie: cookiePair } });
+    assert.equal(res.status, 200);
+    const profiles = ((await res.json()) as { items: { id: string; slug: string; token: string }[] })
+      .items;
+    assert.equal(profiles.length, 1);
+    const main = profiles[0];
+
+    // 6. Wrong token returns 404
+    res = await app.request(`/sub/wrong-token/${main.slug}.yaml`);
+    assert.equal(res.status, 404);
+
+    // 7. Valid token returns Mihomo YAML with imported node
+    res = await app.request(`/sub/${main.token}/${main.slug}.yaml`);
+    assert.equal(res.status, 200);
+    const yamlText = await res.text();
+    assert.ok(yamlText.includes('US-Direct'));
+    assert.ok(yamlText.includes('proxy-groups:'));
+    assert.ok(yamlText.includes('MATCH,'));
+
+    // 8. Base64 format endpoint returns decodable URI list
+    res = await app.request(`/sub/${main.token}/${main.slug}.txt`);
+    assert.equal(res.status, 200);
+    const decoded = Buffer.from(await res.text(), 'base64').toString('utf8');
+    assert.ok(decoded.includes('trojan://pass123@us.example.com:443'));
+
+    // 9. CSRF cross-origin POST is rejected
+    res = await app.request('/api/custom-rules', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: 'sub.example.com',
+        Origin: 'https://evil.example.net',
+        Cookie: cookiePair,
+      },
+      body: JSON.stringify({ rule_type: 'DOMAIN', payload: 'a.com', target: 'DIRECT' }),
+    });
+    assert.equal(res.status, 403);
+
+    // 10. Invalid rule_type is rejected
+    res = await app.request('/api/custom-rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ rule_type: 'INVALID-RULE', payload: 'a.com', target: 'DIRECT' }),
+    });
+    assert.equal(res.status, 400);
+  });
+});

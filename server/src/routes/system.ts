@@ -1,0 +1,281 @@
+import { Hono } from 'hono';
+import {
+  getDb,
+  getSetting,
+  listAuditLogs,
+  listChainProxies,
+  listCustomNodes,
+  listCustomRules,
+  listProfiles,
+  listProxyGroups,
+  listRulesets,
+  listSubscriptions,
+  setSetting,
+} from '../db/index.js';
+import { processSubscriptionNodes } from '../services/composer.js';
+
+export const systemRoutes = new Hono();
+
+systemRoutes.get('/dashboard', (c) => {
+  const subs = listSubscriptions();
+  const customNodes = listCustomNodes();
+  const chains = listChainProxies();
+  const rulesets = listRulesets();
+  const customRules = listCustomRules();
+  const groups = listProxyGroups();
+  const profiles = listProfiles();
+  const logs = listAuditLogs(20);
+
+  let totalSubNodes = 0;
+  const subSummaries = subs.map((s) => {
+    const filteredCount = processSubscriptionNodes(s).nodes.length;
+    if (s.enabled) totalSubNodes += filteredCount;
+    return {
+      id: s.id,
+      name: s.name,
+      enabled: s.enabled,
+      raw_node_count: s.raw_node_count,
+      filtered_node_count: filteredCount,
+      userinfo: s.userinfo,
+      last_sync_at: s.last_sync_at,
+      last_status: s.last_status,
+      last_error: s.last_error,
+    };
+  });
+
+  const totalCachedRules = rulesets
+    .filter((r) => r.enabled)
+    .reduce((acc, r) => acc + r.rule_count, 0);
+
+  return c.json({
+    stats: {
+      subscriptions: subs.length,
+      enabledSubscriptions: subs.filter((s) => s.enabled).length,
+      subNodes: totalSubNodes,
+      customNodes: customNodes.filter((n) => n.enabled).length,
+      chains: chains.filter((ch) => ch.enabled).length,
+      rulesets: rulesets.filter((r) => r.enabled).length,
+      unsyncedRulesets: rulesets.filter((r) => r.enabled && r.rule_count === 0).length,
+      cachedRules: totalCachedRules,
+      customRules: customRules.filter((r) => r.enabled).length,
+      groups: groups.filter((g) => g.enabled).length,
+      profiles: profiles.length,
+    },
+    subscriptions: subSummaries,
+    recentLogs: logs,
+  });
+});
+
+systemRoutes.get('/logs', (c) => {
+  const raw = Number(c.req.query('limit') || 100);
+  const limit = Number.isFinite(raw) ? Math.max(1, Math.min(Math.floor(raw), 500)) : 100;
+  return c.json({ items: listAuditLogs(limit) });
+});
+
+systemRoutes.delete('/logs', (c) => {
+  getDb().exec('DELETE FROM audit_logs');
+  return c.json({ ok: true });
+});
+
+systemRoutes.get('/settings', (c) => {
+  return c.json({
+    global_proxy: getSetting('global_proxy', ''),
+    github_mirror: getSetting('github_mirror', ''),
+    auto_sync_interval_min: Number(getSetting('auto_sync_interval_min', '360')),
+    ruleset_sync_interval_min: Number(getSetting('ruleset_sync_interval_min', '1440')),
+  });
+});
+
+function validateOptionalUrl(raw: string, allowedProtocols: string[]): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (!allowedProtocols.includes(u.protocol)) {
+      return `不支持的协议: ${u.protocol}`;
+    }
+    return null;
+  } catch {
+    return `无效的 URL: ${raw}`;
+  }
+}
+
+systemRoutes.put('/settings', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  if (body.global_proxy !== undefined) {
+    const proxy = String(body.global_proxy).trim();
+    const err = validateOptionalUrl(proxy, ['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks:']);
+    if (err) return c.json({ error: `全局抓取代理格式无效 (${err})` }, 400);
+    setSetting('global_proxy', proxy);
+  }
+  if (body.github_mirror !== undefined) {
+    const mirror = String(body.github_mirror).trim();
+    const err = validateOptionalUrl(mirror, ['http:', 'https:']);
+    if (err) return c.json({ error: `GitHub 镜像前缀格式无效 (${err})` }, 400);
+    setSetting('github_mirror', mirror);
+  }
+  if (body.auto_sync_interval_min !== undefined) {
+    const val = Math.max(0, Math.min(10080, Number(body.auto_sync_interval_min) || 0));
+    setSetting('auto_sync_interval_min', String(val));
+  }
+  if (body.ruleset_sync_interval_min !== undefined) {
+    const val = Math.max(0, Math.min(43200, Number(body.ruleset_sync_interval_min) || 0));
+    setSetting('ruleset_sync_interval_min', String(val));
+  }
+  return c.json({ ok: true });
+});
+
+systemRoutes.get('/backup', (c) => {
+  const backup = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    settings: {
+      base_template_yaml: getSetting('base_template_yaml', ''),
+      global_proxy: getSetting('global_proxy', ''),
+      github_mirror: getSetting('github_mirror', ''),
+      auto_sync_interval_min: getSetting('auto_sync_interval_min', '360'),
+      ruleset_sync_interval_min: getSetting('ruleset_sync_interval_min', '1440'),
+    },
+    subscriptions: getDb().prepare('SELECT * FROM subscriptions').all(),
+    custom_nodes: getDb().prepare('SELECT * FROM custom_nodes').all(),
+    chain_proxies: getDb().prepare('SELECT * FROM chain_proxies').all(),
+    rulesets: getDb().prepare('SELECT * FROM rulesets').all(),
+    custom_rules: getDb().prepare('SELECT * FROM custom_rules').all(),
+    proxy_groups: getDb().prepare('SELECT * FROM proxy_groups').all(),
+    profiles: getDb().prepare('SELECT * FROM profiles').all(),
+  };
+
+  c.header('Cache-Control', 'no-store');
+  c.header('Content-Disposition', `attachment; filename="subforge-backup-${Date.now()}.json"`);
+  return c.json(backup);
+});
+
+systemRoutes.post('/restore', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || body.version !== 1) {
+    return c.json({ error: '无效的备份文件格式（需要 version: 1）' }, 400);
+  }
+
+  const db = getDb();
+  const tables = [
+    'subscriptions',
+    'custom_nodes',
+    'chain_proxies',
+    'rulesets',
+    'custom_rules',
+    'proxy_groups',
+    'profiles',
+  ] as const;
+
+  const allowedColumns: Record<string, Set<string>> = {};
+  for (const t of tables) {
+    const cols = db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[];
+    allowedColumns[t] = new Set(cols.map((col) => col.name));
+  }
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    if (body.settings && typeof body.settings === 'object') {
+      const s = body.settings as Record<string, unknown>;
+      for (const k of ['base_template_yaml', 'global_proxy', 'github_mirror']) {
+        if (typeof s[k] === 'string') {
+          setSetting(k, s[k] as string);
+        }
+      }
+      if (s.auto_sync_interval_min !== undefined) {
+        const v = Math.max(0, Math.min(10080, Number(s.auto_sync_interval_min) || 0));
+        setSetting('auto_sync_interval_min', String(v));
+      }
+      if (s.ruleset_sync_interval_min !== undefined) {
+        const v = Math.max(0, Math.min(43200, Number(s.ruleset_sync_interval_min) || 0));
+        setSetting('ruleset_sync_interval_min', String(v));
+      }
+    }
+
+    const requiredNonEmptyByTable: Record<string, string[]> = {
+      subscriptions: ['id', 'name', 'url'],
+      custom_nodes: ['id', 'name', 'proxy_json'],
+      chain_proxies: ['id', 'name', 'landing_key', 'dialer_proxy'],
+      rulesets: ['id', 'name', 'url', 'target'],
+      custom_rules: ['id', 'rule_type', 'payload', 'target'],
+      proxy_groups: ['id', 'name', 'type'],
+      profiles: ['id', 'name', 'slug', 'token'],
+    };
+
+    const jsonArrayColumns: Record<string, string[]> = {
+      subscriptions: ['rename_rules', 'cached_nodes'],
+      custom_nodes: ['tags'],
+      rulesets: ['cached_rules'],
+      proxy_groups: ['include_sources', 'static_proxies'],
+      profiles: [
+        'source_ids',
+        'source_order',
+        'node_order',
+        'pinned_keys',
+        'excluded_keys',
+        'ruleset_ids',
+        'group_ids',
+      ],
+    };
+    const jsonObjectColumns: Record<string, string[]> = {
+      subscriptions: ['userinfo'],
+      custom_nodes: ['proxy_json'],
+      chain_proxies: ['override_json'],
+    };
+
+    for (const table of tables) {
+      const rows = body[table];
+      if (!Array.isArray(rows)) continue;
+      if (rows.length > 2000) {
+        throw new Error(`表 ${table} 行数超出上限 (2000)`);
+      }
+      db.exec(`DELETE FROM "${table}"`);
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) {
+          throw new Error(`表 ${table} 包含非对象记录`);
+        }
+        const record = row as Record<string, unknown>;
+        for (const reqField of requiredNonEmptyByTable[table] || []) {
+          const val = record[reqField];
+          if (typeof val !== 'string' || !val.trim()) {
+            throw new Error(`表 ${table} 缺少必填字段 "${reqField}"`);
+          }
+        }
+        for (const col of jsonArrayColumns[table] || []) {
+          if (record[col] !== undefined && record[col] !== null) {
+            const parsed = typeof record[col] === 'string' ? JSON.parse(record[col] as string) : record[col];
+            if (!Array.isArray(parsed)) {
+              throw new Error(`表 ${table} 字段 "${col}" 必须是 JSON 数组`);
+            }
+          }
+        }
+        for (const col of jsonObjectColumns[table] || []) {
+          if (record[col] !== undefined && record[col] !== null) {
+            const parsed = typeof record[col] === 'string' ? JSON.parse(record[col] as string) : record[col];
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error(`表 ${table} 字段 "${col}" 必须是 JSON 对象`);
+            }
+          }
+        }
+        const entries = Object.entries(record).filter(([k]) => allowedColumns[table].has(k));
+        if (entries.length === 0) continue;
+        const colNames = entries.map(([k]) => `"${k.replace(/"/g, '""')}"`).join(', ');
+        const placeholders = entries.map(() => '?').join(', ');
+        const values = entries.map(([, v]) =>
+          v === null || v === undefined ? null : typeof v === 'object' ? JSON.stringify(v) : v,
+        );
+        db.prepare(`INSERT INTO "${table}" (${colNames}) VALUES (${placeholders})`).run(
+          ...(values as (string | number | null)[]),
+        );
+      }
+    }
+
+    db.exec('COMMIT');
+    return c.json({ ok: true });
+  } catch (err) {
+    db.exec('ROLLBACK');
+    return c.json(
+      { error: `恢复失败: ${err instanceof Error ? err.message : String(err)}` },
+      400,
+    );
+  }
+});

@@ -1,0 +1,42 @@
+# Stage 1: Build backend & frontend
+FROM node:24-alpine AS builder
+WORKDIR /build
+
+COPY package.json ./
+COPY server/package.json server/package-lock.json* ./server/
+COPY web/package.json web/package-lock.json* ./web/
+
+RUN npm --prefix server ci --no-audit --no-fund --ignore-scripts && \
+    npm --prefix web ci --no-audit --no-fund --ignore-scripts
+
+COPY server ./server
+COPY web ./web
+
+RUN npm --prefix server run build && \
+    npm --prefix web run build && \
+    npm --prefix server prune --omit=dev
+
+# Stage 2: Minimal non-root runtime image
+FROM node:24-alpine AS runtime
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV PORT=8787
+ENV DATA_DIR=/app/data
+ENV WEB_DIST_DIR=/app/web/dist
+
+COPY --from=builder /build/server/package.json ./server/package.json
+COPY --from=builder /build/server/node_modules ./server/node_modules
+COPY --from=builder /build/server/dist ./server/dist
+COPY --from=builder /build/web/dist ./web/dist
+
+RUN mkdir -p /app/data && chown -R node:node /app
+
+USER node
+
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:${PORT}/healthz || exit 1
+
+CMD ["node", "server/dist/src/index.js"]

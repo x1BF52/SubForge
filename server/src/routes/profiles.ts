@@ -1,0 +1,309 @@
+import { Hono } from 'hono';
+import yaml from 'js-yaml';
+import {
+  genId,
+  genToken,
+  getDb,
+  getProfile,
+  listProfiles,
+} from '../db/index.js';
+import { composeProfile } from '../services/composer.js';
+
+const VALID_SORT_MODES = new Set(['none', 'region_natural', 'name_natural']);
+
+export const profileRoutes = new Hono();
+
+function sanitizeSlug(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+profileRoutes.get('/', (c) => {
+  return c.json({ items: listProfiles() });
+});
+
+profileRoutes.post('/', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const name = String(body.name || '').trim();
+  const slug = sanitizeSlug(String(body.slug || name || `profile-${Date.now()}`));
+  if (!name || !slug) {
+    return c.json({ error: '名称和英文标识 (slug) 不能为空' }, 400);
+  }
+  const autoSortMode = String(body.auto_sort_mode || 'region_natural');
+  if (!VALID_SORT_MODES.has(autoSortMode)) {
+    return c.json({ error: '无效的自动排序模式' }, 400);
+  }
+  const customBaseYaml = String(body.custom_base_yaml || '');
+  if (customBaseYaml.trim()) {
+    try {
+      const parsed = yaml.load(customBaseYaml);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return c.json({ error: '自定义基础 YAML 根节点必须是对象' }, 400);
+      }
+    } catch (err) {
+      return c.json(
+        { error: `自定义基础 YAML 语法错误: ${err instanceof Error ? err.message : String(err)}` },
+        400,
+      );
+    }
+  }
+
+  const now = Date.now();
+  const id = genId('prof');
+  const token = genToken();
+
+  try {
+    getDb()
+      .prepare(`
+        INSERT INTO profiles (
+          id, name, slug, token, enabled, source_ids, include_custom_nodes, include_chains,
+          source_order, auto_sort_mode, node_order, pinned_keys, excluded_keys,
+          ruleset_ids, group_ids, aggregate_userinfo, update_interval, custom_base_yaml,
+          final_target, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        name,
+        slug,
+        token,
+        body.enabled === false ? 0 : 1,
+        JSON.stringify(Array.isArray(body.source_ids) ? body.source_ids : []),
+        body.include_custom_nodes === false ? 0 : 1,
+        body.include_chains === false ? 0 : 1,
+        JSON.stringify(
+          Array.isArray(body.source_order) ? body.source_order : ['chains', 'custom'],
+        ),
+        autoSortMode,
+        JSON.stringify(Array.isArray(body.node_order) ? body.node_order : []),
+        JSON.stringify(Array.isArray(body.pinned_keys) ? body.pinned_keys : []),
+        JSON.stringify(Array.isArray(body.excluded_keys) ? body.excluded_keys : []),
+        JSON.stringify(Array.isArray(body.ruleset_ids) ? body.ruleset_ids : []),
+        JSON.stringify(Array.isArray(body.group_ids) ? body.group_ids : []),
+        body.aggregate_userinfo === false ? 0 : 1,
+        Math.max(1, Math.min(720, Number(body.update_interval) || 24)),
+        customBaseYaml,
+        String(body.final_target || '🚀 节点选择'),
+        now,
+        now,
+      );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('UNIQUE')) {
+      return c.json({ error: `标识 slug "${slug}" 已存在，请换一个` }, 409);
+    }
+    throw err;
+  }
+
+  return c.json({ item: getProfile(id) }, 201);
+});
+
+profileRoutes.put('/:id', async (c) => {
+  const id = c.req.param('id');
+  const existing = getProfile(id);
+  if (!existing) return c.json({ error: '方案不存在' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const name = body.name !== undefined ? String(body.name).trim() : existing.name;
+  const slug = body.slug !== undefined ? sanitizeSlug(String(body.slug)) : existing.slug;
+  if (!name || !slug) return c.json({ error: '名称和标识不能为空' }, 400);
+
+  const customBaseYaml =
+    body.custom_base_yaml !== undefined ? String(body.custom_base_yaml) : existing.custom_base_yaml;
+  if (customBaseYaml.trim()) {
+    try {
+      const parsed = yaml.load(customBaseYaml);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return c.json({ error: '自定义基础 YAML 根节点必须是对象' }, 400);
+      }
+    } catch (err) {
+      return c.json(
+        { error: `自定义基础 YAML 语法错误: ${err instanceof Error ? err.message : String(err)}` },
+        400,
+      );
+    }
+  }
+
+  const autoSortMode =
+    body.auto_sort_mode !== undefined ? String(body.auto_sort_mode) : existing.auto_sort_mode;
+  if (!VALID_SORT_MODES.has(autoSortMode)) {
+    return c.json({ error: '无效的自动排序模式' }, 400);
+  }
+
+  try {
+    getDb()
+      .prepare(`
+        UPDATE profiles
+        SET name = ?, slug = ?, enabled = ?, source_ids = ?, include_custom_nodes = ?,
+            include_chains = ?, source_order = ?, auto_sort_mode = ?, node_order = ?,
+            pinned_keys = ?, excluded_keys = ?, ruleset_ids = ?, group_ids = ?,
+            aggregate_userinfo = ?, update_interval = ?, custom_base_yaml = ?,
+            final_target = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        name,
+        slug,
+        body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        JSON.stringify(Array.isArray(body.source_ids) ? body.source_ids : existing.source_ids),
+        body.include_custom_nodes !== undefined
+          ? body.include_custom_nodes
+            ? 1
+            : 0
+          : existing.include_custom_nodes
+            ? 1
+            : 0,
+        body.include_chains !== undefined
+          ? body.include_chains
+            ? 1
+            : 0
+          : existing.include_chains
+            ? 1
+            : 0,
+        JSON.stringify(
+          Array.isArray(body.source_order) ? body.source_order : existing.source_order,
+        ),
+        autoSortMode,
+        JSON.stringify(Array.isArray(body.node_order) ? body.node_order : existing.node_order),
+        JSON.stringify(Array.isArray(body.pinned_keys) ? body.pinned_keys : existing.pinned_keys),
+        JSON.stringify(
+          Array.isArray(body.excluded_keys) ? body.excluded_keys : existing.excluded_keys,
+        ),
+        JSON.stringify(Array.isArray(body.ruleset_ids) ? body.ruleset_ids : existing.ruleset_ids),
+        JSON.stringify(Array.isArray(body.group_ids) ? body.group_ids : existing.group_ids),
+        body.aggregate_userinfo !== undefined
+          ? body.aggregate_userinfo
+            ? 1
+            : 0
+          : existing.aggregate_userinfo
+            ? 1
+            : 0,
+        body.update_interval !== undefined
+          ? Number(body.update_interval)
+          : existing.update_interval,
+        customBaseYaml,
+        body.final_target !== undefined ? String(body.final_target) : existing.final_target,
+        Date.now(),
+        id,
+      );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('UNIQUE')) {
+      return c.json({ error: `标识 slug "${slug}" 已存在` }, 409);
+    }
+    throw err;
+  }
+
+  return c.json({ item: getProfile(id) });
+});
+
+profileRoutes.delete('/:id', (c) => {
+  const id = c.req.param('id');
+  const res = getDb().prepare('DELETE FROM profiles WHERE id = ?').run(id);
+  if (res.changes === 0) return c.json({ error: '方案不存在' }, 404);
+  return c.json({ ok: true });
+});
+
+profileRoutes.post('/:id/reset-token', (c) => {
+  const id = c.req.param('id');
+  if (!getProfile(id)) return c.json({ error: '方案不存在' }, 404);
+  const newToken = genToken();
+  getDb()
+    .prepare('UPDATE profiles SET token = ?, updated_at = ? WHERE id = ?')
+    .run(newToken, Date.now(), id);
+  return c.json({ item: getProfile(id) });
+});
+
+profileRoutes.get('/:id/nodes', (c) => {
+  const id = c.req.param('id');
+  const profile = getProfile(id);
+  if (!profile) return c.json({ error: '方案不存在' }, 404);
+
+  const composed = composeProfile(profile);
+  return c.json({
+    total: composed.nodes.length,
+    activeCount: composed.activeNodes.length,
+    issues: composed.issues,
+    nodes: composed.nodes.map((n) => ({
+      stableKey: n.stableKey,
+      sourceId: n.sourceId,
+      sourceName: n.sourceName,
+      originalName: n.originalName,
+      name: n.proxy.name,
+      type: n.proxy.type,
+      server: n.proxy.server,
+      port: n.proxy.port,
+      dialerProxy: typeof n.proxy['dialer-proxy'] === 'string' ? n.proxy['dialer-proxy'] : '',
+      pinned: n.pinned,
+      excluded: n.excluded,
+      isChain: n.isChain,
+    })),
+  });
+});
+
+profileRoutes.put('/:id/order', async (c) => {
+  const id = c.req.param('id');
+  const existing = getProfile(id);
+  if (!existing) return c.json({ error: '方案不存在' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    source_order?: string[];
+    auto_sort_mode?: string;
+    node_order?: string[];
+    pinned_keys?: string[];
+    excluded_keys?: string[];
+  };
+
+  const autoSortMode =
+    body.auto_sort_mode !== undefined ? String(body.auto_sort_mode) : existing.auto_sort_mode;
+  if (!VALID_SORT_MODES.has(autoSortMode)) {
+    return c.json({ error: '无效的自动排序模式' }, 400);
+  }
+
+  getDb()
+    .prepare(`
+      UPDATE profiles
+      SET source_order = ?, auto_sort_mode = ?, node_order = ?, pinned_keys = ?, excluded_keys = ?, updated_at = ?
+      WHERE id = ?
+    `)
+    .run(
+      JSON.stringify(
+        Array.isArray(body.source_order) ? body.source_order : existing.source_order,
+      ),
+      autoSortMode,
+      JSON.stringify(Array.isArray(body.node_order) ? body.node_order : existing.node_order),
+      JSON.stringify(Array.isArray(body.pinned_keys) ? body.pinned_keys : existing.pinned_keys),
+      JSON.stringify(
+        Array.isArray(body.excluded_keys) ? body.excluded_keys : existing.excluded_keys,
+      ),
+      Date.now(),
+      id,
+    );
+
+  return c.json({ item: getProfile(id) });
+});
+
+profileRoutes.get('/:id/preview', (c) => {
+  const id = c.req.param('id');
+  const profile = getProfile(id);
+  if (!profile) return c.json({ error: '方案不存在' }, 404);
+
+  const composed = composeProfile(profile);
+  const full = c.req.query('full') === '1';
+  const maxChars = full ? 5_000_000 : 120_000;
+  const truncated = composed.yaml.length > maxChars;
+
+  return c.json({
+    nodeCount: composed.activeNodes.length,
+    groupCount: composed.groupNames.length,
+    ruleCount: composed.ruleCount,
+    byteLength: Buffer.byteLength(composed.yaml, 'utf8'),
+    truncated,
+    issues: composed.issues,
+    yaml: truncated ? composed.yaml.slice(0, maxChars) : composed.yaml,
+  });
+});
