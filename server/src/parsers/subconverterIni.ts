@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { ProxyGroupType } from '../types.js';
-import { validateCustomRuleInput } from './ruleset.js';
+import { splitRuleFields, validateCustomRuleInput } from './ruleset.js';
 
 export interface ParsedIniGroup {
   name: string;
@@ -199,10 +199,10 @@ export function parseSubconverterIni(rawText: string): ParsedSubconverterIni {
       const rest = value.slice(firstComma + 1).trim();
       if (!target || !rest) continue;
 
-      // Inline rule: []FINAL or []RULE-TYPE,PAYLOAD[,no-resolve]
+      // Inline rule: []FINAL or []RULE-TYPE,PAYLOAD[,no-resolve] (supports AND/OR/NOT nested parens)
       if (rest.startsWith('[]')) {
         const inlineExpr = rest.slice(2).trim();
-        const parts = inlineExpr.split(',').map((s) => s.trim()).filter(Boolean);
+        const parts = splitRuleFields(inlineExpr);
         const ruleType = (parts[0] || '').toUpperCase();
 
         if (ruleType === 'FINAL' || ruleType === 'MATCH') {

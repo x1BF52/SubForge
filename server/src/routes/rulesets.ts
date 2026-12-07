@@ -8,7 +8,7 @@ import {
   listCustomRules,
   listRulesets,
 } from '../db/index.js';
-import { validateCustomRuleInput } from '../parsers/ruleset.js';
+import { splitRuleFields, validateCustomRuleInput } from '../parsers/ruleset.js';
 import { parseSubconverterIni } from '../parsers/subconverterIni.js';
 import { syncAllRulesets, syncRuleset } from '../services/sync.js';
 
@@ -520,10 +520,7 @@ function parseCustomRulesInput(rawText: string): {
     const hashIdx = trimmed.indexOf('#');
     const rulePart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
     const commentPart = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
-    const parts = rulePart
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const parts = splitRuleFields(rulePart);
     if (parts.length < 3) {
       skipped++;
       continue;

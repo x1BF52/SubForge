@@ -26,7 +26,51 @@ export const KNOWN_RULE_TYPES = new Set([
   'UID',
   'NETWORK',
   'DSCP',
+  'AND',
+  'OR',
+  'NOT',
 ]);
+
+const LOGIC_RULE_TYPES = new Set(['AND', 'OR', 'NOT']);
+
+export function splitRuleFields(line: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '(') {
+      depth++;
+      current += ch;
+    } else if (ch === ')') {
+      if (depth > 0) depth--;
+      current += ch;
+    } else if (ch === ',' && depth === 0) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim().length > 0 || parts.length > 0) {
+    parts.push(current.trim());
+  }
+  return parts.filter(Boolean);
+}
+
+function isBalancedParentheses(input: string): boolean {
+  const s = input.trim();
+  if (!s.startsWith('(') || !s.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')') {
+      depth--;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
 
 const IP_RULE_TYPES = new Set(['IP-CIDR', 'IP-CIDR6', 'IP-ASN', 'GEOIP', 'IP-SUFFIX']);
 
@@ -64,7 +108,11 @@ export function validateCustomRuleInput(
   if (!payload || /[\r\n]/.test(payload)) {
     return '规则匹配内容不能为空或包含换行符';
   }
-  if (
+  if (LOGIC_RULE_TYPES.has(t)) {
+    if (!isBalancedParentheses(payload)) {
+      return `逻辑规则 ${t} 的条件表达式必须以成对括号包裹，例如 ((NETWORK,UDP),(DST-PORT,443))`;
+    }
+  } else if (
     t !== 'DOMAIN-REGEX' &&
     t !== 'PROCESS-NAME-REGEX' &&
     t !== 'PROCESS-PATH-REGEX' &&
@@ -97,12 +145,13 @@ export function normalizeRuleEntry(
     return null;
   }
 
-  // Already typed rule? e.g. DOMAIN-SUFFIX,example.com or IP-CIDR,1.1.1.0/24,no-resolve
-  const commaParts = line.split(',').map((s) => s.trim());
-  const firstUpper = commaParts[0].toUpperCase();
+  // Already typed rule? e.g. DOMAIN-SUFFIX,example.com or AND,((NETWORK,UDP),(DST-PORT,443))
+  const commaParts = splitRuleFields(line);
+  const firstUpper = (commaParts[0] || '').toUpperCase();
   if (commaParts.length >= 2 && KNOWN_RULE_TYPES.has(firstUpper)) {
     const payload = commaParts[1];
     if (!payload || /[\r\n]/.test(payload)) return null;
+    if (LOGIC_RULE_TYPES.has(firstUpper) && !isBalancedParentheses(payload)) return null;
     if (firstUpper === 'IP-CIDR' && !isValidCidr(payload, 4)) return null;
     if (firstUpper === 'IP-CIDR6' && !isValidCidr(payload, 6)) return null;
     return `${firstUpper},${payload}`;

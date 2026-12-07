@@ -63,7 +63,7 @@ dns:
 `;
 
 export const DEFAULT_EXCLUDE_REGEX =
-  '剩余流量|套餐到期|过期时间|官网|失联|重置|流量|到期|群组|频道|通知|测试|维护|距离下次|邀请|客服|教程|客户端|Expire|Traffic|Reset';
+  '剩余流量|已用流量|流量重置|流量查询|套餐到期|过期时间|距离下次重置|官网|失联|防失联|群组|频道|通知|维护中|邀请|客服|教程|客户端|Expire|Traffic|Reset';
 
 export interface DefaultRulesetSeed {
   name: string;

@@ -83,6 +83,9 @@ const DYNAMIC_CONTEXT_RULE_TYPES = new Set([
   'NETWORK',
   'UID',
   'DSCP',
+  'AND',
+  'OR',
+  'NOT',
 ]);
 
 function matchesRule(

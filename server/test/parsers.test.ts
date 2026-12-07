@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { parseRulesetContent } from '../src/parsers/ruleset.js';
+import { DEFAULT_EXCLUDE_REGEX } from '../src/db/defaults.js';
+import { parseRulesetContent, validateCustomRuleInput } from '../src/parsers/ruleset.js';
 import { parseSubconverterIni } from '../src/parsers/subconverterIni.js';
 import { parseSubscriptionContent, parseUserinfoHeader } from '../src/parsers/subscription.js';
 import { parseProxyUri, proxyToUri } from '../src/parsers/uri.js';
@@ -213,6 +214,7 @@ ruleset=全球直连,[]GEOSITE,private
 ruleset=全球直连,clash-domain:https://testingcf.jsdelivr.net/gh/Aethersailor/Custom_OpenClash_Rules@main/rule/Custom_Direct_Domain.mrs,28800
 ruleset=全球直连,[]DST-PORT,53
 ruleset=广告轻,https://testingcf.jsdelivr.net/gh/ACL4SSR/ACL4SSR@master/Clash/BanAD.list,86400
+ruleset=REJECT,[]AND,((NETWORK,UDP),(DST-PORT,443))
 ruleset=AI服务,[]GEOSITE,openai
 ruleset=全球直连,clash-ipcidr:https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs,86400
 ruleset=全球直连,[]GEOIP,cn
@@ -235,7 +237,23 @@ custom_proxy_group=全球直连\`select\`[]DIRECT
     const rulesets = parsed.flowItems.filter((i) => i.kind === 'ruleset');
     const customRules = parsed.flowItems.filter((i) => i.kind === 'custom_rule');
     assert.equal(rulesets.length, 3);
-    assert.equal(customRules.length, 5);
+    assert.equal(customRules.length, 6);
+
+    const quicRule = customRules.find((r) => r.rule_type === 'AND');
+    assert.ok(quicRule);
+    assert.equal(quicRule.payload, '((NETWORK,UDP),(DST-PORT,443))');
+    assert.equal(quicRule.target, 'REJECT');
+
+    // Logical rule validation catches unbalanced parentheses
+    assert.equal(validateCustomRuleInput('AND', '((NETWORK,UDP),(DST-PORT,443))', 'REJECT'), null);
+    assert.ok(validateCustomRuleInput('AND', '((NETWORK,UDP)', 'REJECT'));
+
+    // Tightened DEFAULT_EXCLUDE_REGEX filters info placeholders without false-positiving on real nodes
+    const excRe = new RegExp(DEFAULT_EXCLUDE_REGEX, 'i');
+    assert.equal(excRe.test('剩余流量：91.7 GB'), true);
+    assert.equal(excRe.test('距离下次重置剩余：5 天'), true);
+    assert.equal(excRe.test('套餐到期：2026-12-12'), true);
+    assert.equal(excRe.test('🇯🇵 日本 · CDN（备用，联通快乐机） · 流量紧张'), false);
 
     // Every .mrs URL was converted to .yaml text equivalent on raw.githubusercontent.com
     const cnIpRs = rulesets.find((r) => r.url.includes('MetaCubeX/meta-rules-dat'));

@@ -142,6 +142,9 @@ const ruleTypes = [
   'DST-PORT',
   'GEOIP',
   'GEOSITE',
+  'AND',
+  'OR',
+  'NOT',
 ];
 
 async function load() {
