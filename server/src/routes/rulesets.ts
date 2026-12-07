@@ -1,4 +1,6 @@
 import { Hono } from 'hono';
+import yaml from 'js-yaml';
+import { RULESET_CATALOG } from '../db/catalog.js';
 import {
   genId,
   getDb,
@@ -12,6 +14,16 @@ import { syncAllRulesets, syncRuleset } from '../services/sync.js';
 const VALID_FORMATS = new Set(['auto', 'classical', 'domain', 'ipcidr', 'list']);
 
 export const rulesetRoutes = new Hono();
+
+rulesetRoutes.get('/rulesets/catalog', (c) => {
+  const existingUrls = new Set(listRulesets().map((r) => r.url.trim()));
+  return c.json({
+    items: RULESET_CATALOG.map((item) => ({
+      ...item,
+      alreadyAdded: existingUrls.has(item.url),
+    })),
+  });
+});
 
 rulesetRoutes.get('/rulesets', (c) => {
   const items = listRulesets().map((rs) => ({
@@ -229,46 +241,141 @@ rulesetRoutes.post('/custom-rules', async (c) => {
   return c.json({ items: listCustomRules() }, 201);
 });
 
-rulesetRoutes.post('/custom-rules/bulk', async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { text?: string };
-  const lines = String(body.text || '').split(/\r?\n/);
-  const maxOrderRow = getDb()
-    .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM custom_rules')
-    .get() as { m: number };
-  let order = maxOrderRow.m + 1;
-  const now = Date.now();
+function parseCustomRulesInput(rawText: string): {
+  parsed: { rule_type: string; payload: string; target: string; no_resolve: boolean; comment: string }[];
+  skipped: number;
+} {
+  let rawLines: string[] = [];
 
-  const insert = getDb().prepare(`
-    INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, comment, enabled, sort_order, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-  `);
+  // Support Clash YAML with `rules:` array or top-level YAML array
+  if (/^\s*rules\s*:/m.test(rawText)) {
+    try {
+      const loaded = yaml.load(rawText);
+      if (loaded && typeof loaded === 'object' && Array.isArray((loaded as Record<string, unknown>).rules)) {
+        rawLines = (loaded as { rules: unknown[] }).rules.filter(
+          (x): x is string => typeof x === 'string',
+        );
+      }
+    } catch {
+      // Fallback to line-by-line
+    }
+  }
+  if (rawLines.length === 0) {
+    rawLines = rawText.split(/\r?\n/);
+  }
 
-  let added = 0;
-  for (const raw of lines) {
+  const parsed: {
+    rule_type: string;
+    payload: string;
+    target: string;
+    no_resolve: boolean;
+    comment: string;
+  }[] = [];
+  let skipped = 0;
+
+  for (const raw of rawLines) {
     const trimmed = raw.trim().replace(/^-\s*/, '').replace(/^['"]|['"]$/g, '');
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const [rulePart, commentPart] = trimmed.split('#');
-    const parts = rulePart.split(',').map((s) => s.trim()).filter(Boolean);
-    if (parts.length < 3) continue;
+    if (!trimmed || trimmed.startsWith('#') || trimmed === 'rules:') continue;
+    const hashIdx = trimmed.indexOf('#');
+    const rulePart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+    const commentPart = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+    const parts = rulePart
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length < 3) {
+      skipped++;
+      continue;
+    }
     const ruleType = parts[0].toUpperCase();
     const payload = parts[1];
     const target = parts[2];
-    if (validateCustomRuleInput(ruleType, payload, target)) continue;
+    if (validateCustomRuleInput(ruleType, payload, target)) {
+      skipped++;
+      continue;
+    }
     const noResolve = parts.slice(3).some((p) => p.toLowerCase() === 'no-resolve');
-    insert.run(
-      genId('cr'),
-      ruleType,
+    parsed.push({
+      rule_type: ruleType,
       payload,
       target,
-      noResolve ? 1 : 0,
-      (commentPart || '').trim(),
-      order++,
-      now,
-    );
-    added++;
+      no_resolve: noResolve,
+      comment: commentPart.trim(),
+    });
   }
 
-  return c.json({ added, items: listCustomRules() }, 201);
+  return { parsed, skipped };
+}
+
+rulesetRoutes.post('/custom-rules/bulk', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    text?: string;
+    mode?: 'append' | 'replace';
+  };
+  const mode = body.mode === 'replace' ? 'replace' : 'append';
+  const { parsed, skipped } = parseCustomRulesInput(String(body.text || ''));
+
+  const db = getDb();
+  const now = Date.now();
+  db.exec('BEGIN TRANSACTION');
+  try {
+    if (mode === 'replace') {
+      db.exec('DELETE FROM custom_rules');
+    }
+    const maxOrderRow = db
+      .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM custom_rules')
+      .get() as { m: number };
+    let order = maxOrderRow.m + 1;
+
+    const insert = db.prepare(`
+      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, comment, enabled, sort_order, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+    `);
+
+    for (const r of parsed) {
+      insert.run(
+        genId('cr'),
+        r.rule_type,
+        r.payload,
+        r.target,
+        r.no_resolve ? 1 : 0,
+        r.comment,
+        order++,
+        now,
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return c.json({ added: parsed.length, skipped, items: listCustomRules() }, 201);
+});
+
+rulesetRoutes.get('/custom-rules/export', (c) => {
+  const format = (c.req.query('format') || 'yaml').toLowerCase();
+  const rules = listCustomRules().filter((r) => r.enabled);
+  const lines = rules.map((r) => {
+    const base = `${r.rule_type},${r.payload},${r.target}${r.no_resolve ? ',no-resolve' : ''}`;
+    return r.comment ? `${base} # ${r.comment}` : base;
+  });
+
+  if (format === 'txt') {
+    c.header('Content-Disposition', 'attachment; filename="subforge-custom-rules.txt"');
+    return c.text(lines.join('\n'), 200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  }
+
+  const yamlStr = yaml.dump(
+    {
+      rules: rules.map(
+        (r) => `${r.rule_type},${r.payload},${r.target}${r.no_resolve ? ',no-resolve' : ''}`,
+      ),
+    },
+    { lineWidth: -1, noRefs: true },
+  );
+  c.header('Content-Disposition', 'attachment; filename="subforge-custom-rules.yaml"');
+  return c.text(yamlStr, 200, { 'Content-Type': 'text/yaml; charset=utf-8' });
 });
 
 rulesetRoutes.put('/custom-rules/reorder', async (c) => {

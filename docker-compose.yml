@@ -15,12 +15,15 @@ services:
       - COOKIE_SECURE=${COOKIE_SECURE:-false}
       - TRUST_PROXY=${TRUST_PROXY:-false}
       - ALLOW_PRIVATE_FETCH=${ALLOW_PRIVATE_FETCH:-false}
+      - TLS_CERT_FILE=${TLS_CERT_FILE:-}
+      - TLS_KEY_FILE=${TLS_KEY_FILE:-}
       - DEFAULT_FETCH_PROXY=${DEFAULT_FETCH_PROXY:-}
       - DEFAULT_GITHUB_MIRROR=${DEFAULT_GITHUB_MIRROR:-}
     volumes:
-      # 默认使用命名卷，Docker 会自动继承镜像内 node (UID 1000) 权限，避免全新宿主机挂载目录只读报错。
-      # 若需挂载宿主机本地目录（如 ./data:/app/data），请先执行：mkdir -p data && chown 1000:1000 data
+      # 默认使用命名卷，自动继承镜像内 node (UID 1000) 权限。
       - subforge-data:/app/data
+      # 如需原生 HTTPS，取消下面注释并配置 .env 中的 TLS_CERT_FILE / TLS_KEY_FILE：
+      # - /path/to/your/certs:/app/certs:ro
 
 volumes:
   subforge-data:

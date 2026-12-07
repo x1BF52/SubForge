@@ -3,7 +3,40 @@ import { describe, it } from 'node:test';
 import yaml from 'js-yaml';
 import { DEFAULT_BASE_TEMPLATE_YAML } from '../src/db/defaults.js';
 import { composeProfile, type ComposeContextData } from '../src/services/composer.js';
+import { analyzeRulePipeline, simulateRuleMatch } from '../src/services/ruleMatcher.js';
 import type { ProfileRecord } from '../src/types.js';
+
+function makeProfile(overrides: Partial<ProfileRecord> = {}): ProfileRecord {
+  const now = Date.now();
+  return {
+    id: 'p1',
+    name: '主力',
+    slug: 'main',
+    token: 'tok',
+    enabled: true,
+    source_ids: [],
+    include_custom_nodes: true,
+    include_chains: true,
+    source_order: ['chains', 'custom', 'sub_a'],
+    auto_sort_mode: 'region_natural',
+    node_order: [],
+    pinned_keys: [],
+    excluded_keys: [],
+    ruleset_ids: [],
+    group_ids: [],
+    aggregate_userinfo: true,
+    update_interval: 24,
+    custom_base_yaml: '',
+    final_target: '🚀 节点选择',
+    strip_group_emoji: false,
+    strip_node_emoji: false,
+    force_no_resolve: false,
+    force_udp: 'inherit',
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  };
+}
 
 function makeContext(): ComposeContextData {
   const now = Date.now();
@@ -23,6 +56,9 @@ function makeContext(): ComposeContextData {
         rename_rules: [],
         udp_override: 'true',
         skip_cert_override: 'inherit',
+        auto_group: true,
+        auto_group_type: 'select',
+        auto_group_name: '',
         cached_nodes: [
           { name: '剩余流量 100GB', type: 'ss', server: '0.0.0.0', port: 1 },
           { name: 'US 10', type: 'trojan', server: 'us10.a', port: 443, password: 'p' },
@@ -179,29 +215,7 @@ function makeContext(): ComposeContextData {
 
 describe('Mihomo Composer Engine', () => {
   it('filters garbage, clones chain proxy, sorts naturally, strips empty groups, and inlines deduplicated rules', () => {
-    const profile: ProfileRecord = {
-      id: 'p1',
-      name: '主力',
-      slug: 'main',
-      token: 'tok',
-      enabled: true,
-      source_ids: [],
-      include_custom_nodes: true,
-      include_chains: true,
-      source_order: ['chains', 'custom', 'sub_a'],
-      auto_sort_mode: 'region_natural',
-      node_order: [],
-      pinned_keys: [],
-      excluded_keys: [],
-      ruleset_ids: [],
-      group_ids: [],
-      aggregate_userinfo: true,
-      update_interval: 24,
-      custom_base_yaml: '',
-      final_target: '🚀 节点选择',
-      created_at: Date.now(),
-      updated_at: Date.now(),
-    };
+    const profile = makeProfile();
 
     const result = composeProfile(profile, makeContext());
     assert.equal(result.issues.length, 0);
@@ -217,6 +231,11 @@ describe('Mihomo Composer Engine', () => {
       rules: string[];
     };
 
+    // Per-airport dedicated tab was auto-generated and attached to primary select group
+    const airportTab = parsed['proxy-groups'].find((g) => g.name === '✈️ 机场A');
+    assert.ok(airportTab);
+    assert.deepEqual(airportTab.proxies, ['[A] HK 2', '[A] HK 10', '[A] US 10']);
+
     // Chain proxy keeps dialer-proxy and original custom node stays direct
     const chainNode = parsed.proxies.find((p) => p.name === '🔗 链式美国');
     assert.equal(chainNode?.['dialer-proxy'], '🇭🇰 香港节点');
@@ -228,6 +247,7 @@ describe('Mihomo Composer Engine', () => {
     assert.ok(!groupNames.includes('🇹🇼 台湾节点'));
     const mainGroup = parsed['proxy-groups'].find((g) => g.name === '🚀 节点选择')!;
     assert.ok(!mainGroup.proxies.includes('🇹🇼 台湾节点'));
+    assert.ok(mainGroup.proxies.includes('✈️ 机场A'));
 
     // Top custom rule overrides ruleset duplicate for openai.com, and IP-CIDR gets no-resolve
     assert.deepEqual(parsed.rules, [
@@ -238,29 +258,15 @@ describe('Mihomo Composer Engine', () => {
   });
 
   it('respects manual node_order, pinned_keys, and excluded_keys while appending newcomers', () => {
-    const profile: ProfileRecord = {
+    const profile = makeProfile({
       id: 'p2',
       name: '手动序',
       slug: 'manual',
       token: 'tok2',
-      enabled: true,
-      source_ids: [],
-      include_custom_nodes: true,
-      include_chains: true,
-      source_order: ['chains', 'custom', 'sub_a'],
-      auto_sort_mode: 'region_natural',
       node_order: ['sub:sub_a:US 10', 'sub:sub_a:HK 10'],
       pinned_keys: ['custom:node_us'],
       excluded_keys: ['sub:sub_a:HK 2'],
-      ruleset_ids: [],
-      group_ids: [],
-      aggregate_userinfo: true,
-      update_interval: 24,
-      custom_base_yaml: '',
-      final_target: '🚀 节点选择',
-      created_at: Date.now(),
-      updated_at: Date.now(),
-    };
+    });
 
     const result = composeProfile(profile, makeContext());
     const activeNames = result.activeNodes.map((n) => n.proxy.name);
@@ -334,29 +340,14 @@ describe('Mihomo Composer Engine', () => {
       updated_at: Date.now(),
     });
 
-    const profile: ProfileRecord = {
+    const profile = makeProfile({
       id: 'p3',
       name: '安全测试',
       slug: 'safe',
       token: 'tok3',
-      enabled: true,
-      source_ids: [],
-      include_custom_nodes: true,
-      include_chains: true,
-      source_order: ['chains', 'custom', 'sub_a'],
       auto_sort_mode: 'none',
-      node_order: [],
-      pinned_keys: [],
-      excluded_keys: [],
-      ruleset_ids: [],
-      group_ids: [],
       aggregate_userinfo: false,
-      update_interval: 24,
-      custom_base_yaml: '',
-      final_target: '🚀 节点选择',
-      created_at: Date.now(),
-      updated_at: Date.now(),
-    };
+    });
 
     const result = composeProfile(profile, ctx);
     const parsed = yaml.load(result.yaml) as {
@@ -458,29 +449,14 @@ describe('Mihomo Composer Engine', () => {
       updated_at: Date.now(),
     });
 
-    const profile: ProfileRecord = {
+    const profile = makeProfile({
       id: 'p4',
       name: '间接环与命名冲突',
       slug: 'ind',
       token: 'tok4',
-      enabled: true,
-      source_ids: [],
-      include_custom_nodes: true,
-      include_chains: true,
-      source_order: ['chains', 'custom', 'sub_a'],
       auto_sort_mode: 'none',
-      node_order: [],
-      pinned_keys: [],
-      excluded_keys: [],
-      ruleset_ids: [],
-      group_ids: [],
       aggregate_userinfo: false,
-      update_interval: 24,
-      custom_base_yaml: '',
-      final_target: '🚀 节点选择',
-      created_at: Date.now(),
-      updated_at: Date.now(),
-    };
+    });
 
     const result = composeProfile(profile, ctx);
     const parsed = yaml.load(result.yaml) as {
@@ -515,5 +491,46 @@ describe('Mihomo Composer Engine', () => {
       if (!vis.get(node)) assert.equal(hasCycle(node), false, `Cycle remained at ${node}`);
     }
     assert.ok(result.issues.some((i) => i.message.includes('循环引用')));
+  });
+
+  it('strips emojis consistently across groups, dialer-proxy, and rules, and simulates rule matches & overrides', () => {
+    const ctx = makeContext();
+    const profile = makeProfile({
+      strip_group_emoji: true,
+      strip_node_emoji: true,
+      force_no_resolve: true,
+    });
+
+    const composed = composeProfile(profile, ctx);
+    assert.equal(composed.issues.length, 0);
+    assert.ok(composed.groupNames.includes('节点选择'));
+    assert.ok(composed.groupNames.includes('香港节点'));
+    assert.ok(composed.groupNames.includes('机场A'));
+
+    const parsed = yaml.load(composed.yaml) as {
+      proxies: Record<string, unknown>[];
+      rules: string[];
+    };
+    const chain = parsed.proxies.find((p) => p.name === '链式美国');
+    assert.ok(chain);
+    assert.equal(chain['dialer-proxy'], '香港节点');
+    assert.ok(parsed.rules.includes('MATCH,节点选择'));
+    assert.ok(parsed.rules.includes('IP-CIDR,1.1.1.0/24,AI 服务,no-resolve'));
+
+    // Pipeline analysis detects shadowed openai.com rule in OpenAI ruleset (overridden by top custom rule)
+    const pipeline = analyzeRulePipeline(profile, ctx);
+    const rsStage = pipeline.stages.find((s) => s.name === 'OpenAI')!;
+    assert.equal(rsStage.shadowedCount, 1);
+    assert.equal(rsStage.shadowedSamples[0].overriddenBy, '置顶自定义规则');
+
+    // Simulator hits top custom rule for api.openai.com -> DIRECT, and OpenAI CIDR for 1.1.1.8 -> AI 服务
+    const simDomain = simulateRuleMatch(profile, 'https://api.openai.com/v1/chat', undefined, ctx);
+    assert.equal(simDomain.matchedStageName, '置顶自定义规则');
+    assert.equal(simDomain.target, 'DIRECT');
+
+    const simIp = simulateRuleMatch(profile, '1.1.1.8', undefined, ctx);
+    assert.equal(simIp.matchedStageName, 'OpenAI');
+    assert.equal(simIp.target, 'AI 服务');
+    assert.ok(simIp.routeChain.length >= 2);
   });
 });

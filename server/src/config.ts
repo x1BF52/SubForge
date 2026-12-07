@@ -19,6 +19,8 @@ export const config = {
   cookieSecure: parseBool(process.env.COOKIE_SECURE, false),
   trustProxy: parseBool(process.env.TRUST_PROXY, false),
   allowPrivateFetch: parseBool(process.env.ALLOW_PRIVATE_FETCH, false),
+  tlsCertFile: (process.env.TLS_CERT_FILE || '').trim(),
+  tlsKeyFile: (process.env.TLS_KEY_FILE || '').trim(),
   defaultFetchProxy: process.env.DEFAULT_FETCH_PROXY || '',
   defaultGithubMirror: process.env.DEFAULT_GITHUB_MIRROR || '',
   maxFetchBytes: 25 * 1024 * 1024, // 25MB

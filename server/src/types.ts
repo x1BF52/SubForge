@@ -31,6 +31,9 @@ export interface SubscriptionRecord {
   rename_rules: RenameRule[];
   udp_override: 'inherit' | 'true' | 'false';
   skip_cert_override: 'inherit' | 'true' | 'false';
+  auto_group: boolean;
+  auto_group_type: ProxyGroupType;
+  auto_group_name: string;
   cached_nodes: ProxyNode[];
   raw_node_count: number;
   userinfo: SubscriptionUserinfo;
@@ -142,6 +145,10 @@ export interface ProfileRecord {
   update_interval: number;
   custom_base_yaml: string;
   final_target: string;
+  strip_group_emoji: boolean;
+  strip_node_emoji: boolean;
+  force_no_resolve: boolean;
+  force_udp: 'inherit' | 'true' | 'false';
   created_at: number;
   updated_at: number;
 }
@@ -183,7 +190,42 @@ export interface ComposedResult {
   nodes: ResolvedNode[];
   activeNodes: ResolvedNode[];
   groupNames: string[];
+  compiledGroups: { name: string; type: string; proxies: string[]; [key: string]: unknown }[];
+  finalRules: string[];
   ruleCount: number;
   userinfo: SubscriptionUserinfo | null;
   issues: ValidationIssue[];
+}
+
+export interface RulePipelineStage {
+  id: string;
+  kind: 'custom_rules' | 'ruleset' | 'match';
+  name: string;
+  target: string;
+  totalRules: number;
+  effectiveRules: number;
+  shadowedCount: number;
+  shadowedSamples: { rule: string; overriddenBy: string }[];
+  sampleRules: string[];
+}
+
+export interface RuleSimulationStep {
+  stageId: string;
+  stageName: string;
+  kind: 'custom_rules' | 'ruleset' | 'match';
+  status: 'matched' | 'skipped' | 'not_reached';
+  checkedCount: number;
+  matchedRule?: string;
+  target?: string;
+}
+
+export interface RuleSimulationResult {
+  query: string;
+  queryType: 'domain' | 'ipv4' | 'ipv6' | 'process';
+  matched: boolean;
+  matchedStageName: string;
+  matchedRule: string;
+  target: string;
+  routeChain: string[];
+  steps: RuleSimulationStep[];
 }

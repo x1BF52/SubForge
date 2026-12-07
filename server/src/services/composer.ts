@@ -53,6 +53,14 @@ const REGION_RULES: { rank: number; regex: RegExp }[] = [
   { rank: 90, regex: /加拿大|澳大利亚|澳洲|\bCA\b|\bAU\b|Canada|Australia|🇨🇦|🇦🇺/i },
 ];
 
+export function stripEmoji(input: string): string {
+  const cleaned = input
+    .replace(/[\p{Extended_Pictographic}\p{Regional_Indicator}\uFE0E\uFE0F\u200D\u20E3]/gu, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || input.trim();
+}
+
 function getRegionRank(name: string): number {
   for (const r of REGION_RULES) {
     if (r.regex.test(name)) return r.rank;
@@ -63,7 +71,6 @@ function getRegionRank(name: string): number {
 function safeRegex(pattern: string, flags = 'i'): RegExp | null {
   const trimmed = pattern.trim();
   if (!trimmed || trimmed.length > 256) return null;
-  // Reject obvious catastrophic nested quantifiers (basic ReDoS guard)
   if (/(\([^)]*[+*][^)]*\))[+*]/.test(trimmed)) return null;
   try {
     return new RegExp(trimmed, flags);
@@ -174,11 +181,6 @@ function compareNodesTier12(
   return 0;
 }
 
-/**
- * Unified DFS cycle detection across BOTH proxy-groups (group -> group/proxy)
- * and proxy dialer-proxy links (proxy -> group/proxy).
- * Breaks group back-edges and strips cyclic dialer-proxy fields so Mihomo never loops.
- */
 function breakAllReferenceCycles(
   groups: { name: string; proxies: string[] }[],
   proxies: ProxyNode[],
@@ -190,7 +192,7 @@ function breakAllReferenceCycles(
   const proxyMap = new Map<string, ProxyNode>();
   for (const p of proxies) proxyMap.set(p.name, p);
 
-  const state = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
+  const state = new Map<string, 0 | 1 | 2>();
 
   function dfs(nodeName: string, stack: string[]) {
     state.set(nodeName, 1);
@@ -382,8 +384,6 @@ export function composeProfile(
     }
     known.sort((a, b) => manualRank.get(a.stableKey)! - manualRank.get(b.stableKey)!);
 
-    // Insert each source's newcomers right after the last known node of that source,
-    // or append remaining newcomers in Tier 1/2 order.
     const lastIndexBySource = new Map<string, number>();
     known.forEach((n, i) => lastIndexBySource.set(n.sourceId, i));
 
@@ -400,7 +400,6 @@ export function composeProfile(
       }
     });
 
-    // Any newcomers from brand-new sources not yet in known
     for (const n of tier12Sorted) {
       if (!manualRank.has(n.stableKey) && !insertedSources.has(n.sourceId)) {
         ordered.push(n);
@@ -416,41 +415,128 @@ export function composeProfile(
     ordered = [...pinned, ...rest];
   }
 
-  // Pre-collect active candidate group names so proxies never collide with group names in Mihomo
+  // 6. Prepare proxy-groups (user groups + per-airport auto-generated tabs)
   const selectedGroupIds = new Set(profile.group_ids);
-  const seenGroupName = new Set<string>();
-  const candidateGroups: ProxyGroupRecord[] = [];
-  for (const g of data.proxyGroups) {
-    if (!g.enabled) continue;
-    if (selectedGroupIds.size > 0 && !selectedGroupIds.has(g.id)) continue;
-    if (BUILTIN_TARGETS.has(g.name) || seenGroupName.has(g.name)) {
-      issues.push({ level: 'warning', message: `策略组「${g.name}」与内置策略或已有组重名，已跳过` });
-      continue;
-    }
-    seenGroupName.add(g.name);
-    candidateGroups.push(g);
+  const rawUserGroups = data.proxyGroups.filter(
+    (g) => g.enabled && (selectedGroupIds.size === 0 || selectedGroupIds.has(g.id)),
+  );
+
+  // Build auto-generated per-airport dedicated tabs
+  const autoAirportGroups: ProxyGroupRecord[] = [];
+  const autoAirportRawNames: string[] = [];
+  for (const sub of activeSubs) {
+    if (!sub.auto_group) continue;
+    const tabName = (sub.auto_group_name || '').trim() || `✈️ ${sub.name}`;
+    autoAirportRawNames.push(tabName);
+    autoAirportGroups.push({
+      id: `auto_sub_${sub.id}`,
+      name: tabName,
+      type: sub.auto_group_type || 'select',
+      include_sources: [sub.id],
+      filter_regex: '',
+      exclude_regex: '',
+      static_proxies: [],
+      include_all_proxies: true,
+      url: 'https://www.gstatic.com/generate_204',
+      interval: 300,
+      tolerance: 50,
+      lazy: true,
+      strategy: 'consistent-hashing',
+      enabled: true,
+      sort_order: 9000,
+      created_at: sub.created_at,
+    });
   }
 
-  // Deduplicate display names (avoiding collisions with builtin targets & proxy-group names)
+  // Group name rewrite map when strip_group_emoji is enabled
+  const groupNameMap = new Map<string, string>();
+  const mapGroupName = (rawName: string): string => {
+    if (!profile.strip_group_emoji || BUILTIN_TARGETS.has(rawName)) return rawName;
+    return groupNameMap.get(rawName) || stripEmoji(rawName);
+  };
+
+  const allRawGroups = [...rawUserGroups, ...autoAirportGroups];
+  for (const g of allRawGroups) {
+    if (profile.strip_group_emoji) {
+      groupNameMap.set(g.name, stripEmoji(g.name));
+    } else {
+      groupNameMap.set(g.name, g.name);
+    }
+  }
+
+  const seenGroupName = new Set<string>();
+  const candidateGroups: ProxyGroupRecord[] = [];
+  let firstSelectAttached = false;
+
+  for (const g of allRawGroups) {
+    const finalName = mapGroupName(g.name);
+    if (BUILTIN_TARGETS.has(finalName) || seenGroupName.has(finalName)) {
+      if (!g.id.startsWith('auto_sub_')) {
+        issues.push({ level: 'warning', message: `策略组「${finalName}」与内置策略或已有组重名，已跳过` });
+      }
+      continue;
+    }
+    seenGroupName.add(finalName);
+
+    let mappedStatic = g.static_proxies.map((sp) => mapGroupName(sp));
+    // Auto-attach per-airport tabs to the primary (first) select group if not already listed
+    if (!firstSelectAttached && g.type === 'select' && !g.id.startsWith('auto_sub_')) {
+      firstSelectAttached = true;
+      if (autoAirportRawNames.length > 0) {
+        const mappedAirportNames = autoAirportRawNames
+          .map((n) => mapGroupName(n))
+          .filter((n) => !mappedStatic.includes(n) && n !== finalName);
+        if (mappedAirportNames.length > 0) {
+          // Insert after leading auto/chain groups, or right at the start
+          const insertIdx = Math.min(2, mappedStatic.length);
+          mappedStatic = [
+            ...mappedStatic.slice(0, insertIdx),
+            ...mappedAirportNames,
+            ...mappedStatic.slice(insertIdx),
+          ];
+        }
+      }
+    }
+
+    candidateGroups.push({
+      ...g,
+      name: finalName,
+      static_proxies: mappedStatic,
+    });
+  }
+
+  // Deduplicate node display names (applying strip_node_emoji & avoiding collisions with group names)
   const usedNames = new Set<string>([...BUILTIN_TARGETS, ...seenGroupName]);
   const finalAllNodes: ResolvedNode[] = ordered.map((item) => {
-    let candidate = item.proxy.name;
+    let candidate = profile.strip_node_emoji ? stripEmoji(item.proxy.name) : item.proxy.name;
     if (usedNames.has(candidate)) {
       let n = 2;
       while (usedNames.has(`${candidate} (${n})`)) n++;
       candidate = `${candidate} (${n})`;
     }
     usedNames.add(candidate);
+
+    const nextProxy: ProxyNode = { ...item.proxy, name: candidate };
+    if (profile.force_udp === 'true') nextProxy.udp = true;
+    else if (profile.force_udp === 'false') nextProxy.udp = false;
+
+    // Rewrite dialer-proxy if it pointed to a group whose emoji was stripped
+    if (typeof nextProxy['dialer-proxy'] === 'string' && nextProxy['dialer-proxy'].trim()) {
+      const rawDp = nextProxy['dialer-proxy'].trim();
+      if (groupNameMap.has(rawDp)) {
+        nextProxy['dialer-proxy'] = groupNameMap.get(rawDp)!;
+      }
+    }
+
     return {
       ...item,
-      proxy: { ...item.proxy, name: candidate },
+      proxy: nextProxy,
     };
   });
 
   const activeNodes = finalAllNodes.filter((n) => !n.excluded);
   const activeProxyNameSet = new Set(activeNodes.map((n) => n.proxy.name));
 
-  // 6. Compose proxy-groups
   // Pass 1: match nodes for each group (excluding chain nodes whose dialer-proxy points to this group!)
   const groupMatchedNodes = new Map<string, string[]>();
   for (const grp of candidateGroups) {
@@ -471,16 +557,15 @@ export function composeProfile(
     const matched: string[] = [];
     for (const node of activeNodes) {
       if (sourceFilter.size > 0 && !sourceFilter.has(node.sourceId)) continue;
-      // Prevent dialer-proxy self-loop: a chain node routed via group X must not belong to group X
       if (node.proxy['dialer-proxy'] === grp.name) continue;
-      if (incRe && !incRe.test(node.proxy.name)) continue;
+      if (incRe && !incRe.test(node.proxy.name) && !incRe.test(node.originalName)) continue;
       if (excRe && excRe.test(node.proxy.name)) continue;
       matched.push(node.proxy.name);
     }
     groupMatchedNodes.set(grp.name, matched);
   }
 
-  // Pass 2: iteratively omit groups that end up with 0 matched nodes and 0 valid static targets
+  // Pass 2: iteratively omit groups with 0 matched nodes and 0 valid static targets
   const omittedGroupNames = new Set<string>();
   let changed = true;
   while (changed) {
@@ -567,7 +652,7 @@ export function composeProfile(
     compiledGroups.push(obj);
   }
 
-  // Validate dialer-proxy references on active nodes; strip broken dialer-proxy so Mihomo loads cleanly
+  // Validate dialer-proxy references on active nodes
   const sanitizedProxies: ProxyNode[] = activeNodes.map((node) => {
     const copy: ProxyNode = { ...node.proxy };
     const dp = copy['dialer-proxy'];
@@ -585,7 +670,7 @@ export function composeProfile(
     return copy;
   });
 
-  // Pass 4: break any cycles across groups AND proxy dialer-proxy references
+  // Pass 4: unified DFS cycle detection across groups AND proxy dialer-proxy references
   breakAllReferenceCycles(compiledGroups, sanitizedProxies, issues);
 
   // 7. Build inline rules: custom top rules -> enabled rulesets -> MATCH
@@ -594,25 +679,27 @@ export function composeProfile(
     ...keptGroupNames,
     ...activeProxyNameSet,
   ]);
-  const fallbackTarget = validTargets.has(profile.final_target)
-    ? profile.final_target
+  const mappedFinalTarget = mapGroupName(profile.final_target);
+  const fallbackTarget = validTargets.has(mappedFinalTarget)
+    ? mappedFinalTarget
     : keptGroups[0]?.name || 'DIRECT';
 
-  if (profile.final_target && !validTargets.has(profile.final_target)) {
+  if (profile.final_target && !validTargets.has(mappedFinalTarget)) {
     issues.push({
       level: 'warning',
-      message: `兜底策略「${profile.final_target}」不存在，已自动回退为「${fallbackTarget}」`,
+      message: `兜底策略「${mappedFinalTarget}」不存在，已自动回退为「${fallbackTarget}」`,
     });
   }
 
   const finalRules: string[] = [];
   const seenRuleKey = new Set<string>();
 
-  const pushRule = (ruleType: string, payload: string, target: string, noResolve: boolean) => {
+  const pushRule = (ruleType: string, payload: string, rawTarget: string, noResolve: boolean) => {
     const typeUpper = ruleType.toUpperCase();
-    const resolvedTarget = validTargets.has(target) ? target : fallbackTarget;
-    const effectiveNoResolve = noResolve && isIpRuleType(typeUpper);
-    const dedupeKey = `${typeUpper},${payload}`;
+    const mappedTarget = mapGroupName(rawTarget);
+    const resolvedTarget = validTargets.has(mappedTarget) ? mappedTarget : fallbackTarget;
+    const effectiveNoResolve = (noResolve || profile.force_no_resolve) && isIpRuleType(typeUpper);
+    const dedupeKey = `${typeUpper},${payload.toLowerCase()}`;
     if (seenRuleKey.has(dedupeKey)) return;
     seenRuleKey.add(dedupeKey);
 
@@ -642,10 +729,11 @@ export function composeProfile(
       });
       continue;
     }
-    if (!validTargets.has(rs.target)) {
+    const mappedRsTarget = mapGroupName(rs.target);
+    if (!validTargets.has(mappedRsTarget)) {
       issues.push({
         level: 'warning',
-        message: `规则集「${rs.name}」指向的目标「${rs.target}」不存在，已回退为「${fallbackTarget}」`,
+        message: `规则集「${rs.name}」指向的目标「${mappedRsTarget}」不存在，已回退为「${fallbackTarget}」`,
       });
     }
     for (const entry of rs.cached_rules) {
@@ -676,7 +764,6 @@ export function composeProfile(
     });
   }
 
-  // Strip remote rule-providers since all rules are inlined
   delete baseObj['rule-providers'];
   baseObj.proxies = sanitizedProxies;
   baseObj['proxy-groups'] = compiledGroups;
@@ -718,7 +805,7 @@ export function composeProfile(
     }
   }
 
-  // 10. Base64 pure node export (excludes chain nodes since standard URI format cannot express dialer-proxy)
+  // 10. Base64 pure node export
   const uris = activeNodes
     .filter((n) => !n.isChain)
     .map((n) => proxyToUri(n.proxy))
@@ -738,6 +825,8 @@ export function composeProfile(
     nodes: finalAllNodes,
     activeNodes,
     groupNames: keptGroups.map((g) => g.name),
+    compiledGroups,
+    finalRules,
     ruleCount: finalRules.length,
     userinfo,
     issues,

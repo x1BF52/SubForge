@@ -37,6 +37,6 @@ USER node
 EXPOSE 8787
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:${PORT}/healthz || exit 1
+  CMD sh -c 'if [ -n "$TLS_CERT_FILE" ] && [ -n "$TLS_KEY_FILE" ]; then wget --no-check-certificate -qO- https://127.0.0.1:${PORT}/healthz; else wget -qO- http://127.0.0.1:${PORT}/healthz; fi' || exit 1
 
 CMD ["node", "server/dist/src/index.js"]

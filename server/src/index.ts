@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
@@ -155,28 +156,95 @@ if (isMain) {
   initDatabase();
   startBackgroundScheduler();
   const app = createApp();
-  const server = serve(
-    {
-      fetch: app.fetch,
-      port: config.port,
-      hostname: config.host,
-    },
-    (info) => {
-      console.log(`SubForge listening on http://${info.address}:${info.port}`);
-      if (config.disableAuth) {
-        console.log('Auth mode: DISABLED (DISABLE_AUTH=true)');
-      } else if (!isPasswordConfigured()) {
-        const token = ensureSetupToken();
-        console.log('============================================================');
-        console.log(`First-time setup token: ${token}`);
-        console.log('Enter this token in the web UI to set your admin password.');
-        console.log('============================================================');
+
+  const useTls = Boolean(config.tlsCertFile && config.tlsKeyFile);
+  if ((config.tlsCertFile && !config.tlsKeyFile) || (!config.tlsCertFile && config.tlsKeyFile)) {
+    console.error('[TLS] TLS_CERT_FILE and TLS_KEY_FILE must both be set to enable native HTTPS.');
+    process.exit(1);
+  }
+
+  let tlsCertMtime = 0;
+  let tlsKeyMtime = 0;
+  let tlsWatcher: NodeJS.Timeout | null = null;
+
+  const loadTlsPair = () => {
+    const cert = fs.readFileSync(config.tlsCertFile);
+    const key = fs.readFileSync(config.tlsKeyFile);
+    tlsCertMtime = fs.statSync(config.tlsCertFile).mtimeMs;
+    tlsKeyMtime = fs.statSync(config.tlsKeyFile).mtimeMs;
+    return { cert, key };
+  };
+
+  const server = useTls
+    ? serve(
+        {
+          fetch: app.fetch,
+          port: config.port,
+          hostname: config.host,
+          createServer: https.createServer,
+          serverOptions: loadTlsPair(),
+        },
+        (info) => {
+          console.log(`SubForge listening on https://${info.address}:${info.port} (native TLS)`);
+          if (config.disableAuth) {
+            console.log('Auth mode: DISABLED (DISABLE_AUTH=true)');
+          } else if (!isPasswordConfigured()) {
+            const token = ensureSetupToken();
+            console.log('============================================================');
+            console.log(`First-time setup token: ${token}`);
+            console.log('Enter this token in the web UI to set your admin password.');
+            console.log('============================================================');
+          }
+        },
+      )
+    : serve(
+        {
+          fetch: app.fetch,
+          port: config.port,
+          hostname: config.host,
+        },
+        (info) => {
+          console.log(`SubForge listening on http://${info.address}:${info.port}`);
+          if (config.disableAuth) {
+            console.log('Auth mode: DISABLED (DISABLE_AUTH=true)');
+          } else if (!isPasswordConfigured()) {
+            const token = ensureSetupToken();
+            console.log('============================================================');
+            console.log(`First-time setup token: ${token}`);
+            console.log('Enter this token in the web UI to set your admin password.');
+            console.log('============================================================');
+          }
+        },
+      );
+
+  // Hot-reload TLS certificates on SIGHUP or periodic mtime change (e.g. acme.sh renewal)
+  const reloadTlsContext = () => {
+    if (!useTls || !('setSecureContext' in server)) return;
+    try {
+      const nextCertMtime = fs.statSync(config.tlsCertFile).mtimeMs;
+      const nextKeyMtime = fs.statSync(config.tlsKeyFile).mtimeMs;
+      if (nextCertMtime !== tlsCertMtime || nextKeyMtime !== tlsKeyMtime) {
+        const pair = loadTlsPair();
+        (server as unknown as https.Server).setSecureContext(pair);
+        console.log('[TLS] Reloaded updated TLS certificate and key.');
       }
-    },
-  );
+    } catch (err) {
+      console.error('[TLS] Failed to reload TLS certificate:', err);
+    }
+  };
+
+  if (useTls) {
+    tlsWatcher = setInterval(reloadTlsContext, 6 * 60 * 60 * 1000);
+    tlsWatcher.unref();
+    process.on('SIGHUP', () => {
+      tlsCertMtime = 0;
+      reloadTlsContext();
+    });
+  }
 
   const shutdown = () => {
     stopBackgroundScheduler();
+    if (tlsWatcher) clearInterval(tlsWatcher);
     const forceTimer = setTimeout(() => {
       closeDatabase();
       process.exit(1);

@@ -224,6 +224,8 @@ export function initDatabase(dbPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
   `);
 
+  runSchemaMigrations(db);
+
   dbInstance = db;
   seedInitialData(db);
 
@@ -281,6 +283,26 @@ export function setSetting(key: string, value: string): void {
       'INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
     )
     .run(key, value);
+}
+
+function runSchemaMigrations(db: DatabaseSync): void {
+  const ensureColumn = (table: string, col: string, ddl: string) => {
+    const cols = db.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE "${table}" ADD COLUMN ${ddl}`);
+    }
+  };
+
+  // Subscriptions: per-airport dedicated proxy-group tab options
+  ensureColumn('subscriptions', 'auto_group', 'auto_group INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('subscriptions', 'auto_group_type', "auto_group_type TEXT NOT NULL DEFAULT 'select'");
+  ensureColumn('subscriptions', 'auto_group_name', "auto_group_name TEXT DEFAULT ''");
+
+  // Profiles: output tweak controls (emoji toggle, global no-resolve / udp)
+  ensureColumn('profiles', 'strip_group_emoji', 'strip_group_emoji INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'strip_node_emoji', 'strip_node_emoji INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'force_no_resolve', 'force_no_resolve INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'force_udp', "force_udp TEXT NOT NULL DEFAULT 'inherit'");
 }
 
 function seedInitialData(db: DatabaseSync): void {
@@ -378,6 +400,9 @@ function mapSubscription(row: Record<string, unknown>): SubscriptionRecord {
     udp_override: (row.udp_override as SubscriptionRecord['udp_override']) || 'inherit',
     skip_cert_override:
       (row.skip_cert_override as SubscriptionRecord['skip_cert_override']) || 'inherit',
+    auto_group: row.auto_group === undefined ? true : Boolean(row.auto_group),
+    auto_group_type: (row.auto_group_type as ProxyGroupType) || 'select',
+    auto_group_name: String(row.auto_group_name || ''),
     cached_nodes: safeJsonParse<ProxyNode[]>(row.cached_nodes, []),
     raw_node_count: Number(row.raw_node_count || 0),
     userinfo: safeJsonParse<SubscriptionUserinfo>(row.userinfo, {}),
@@ -589,6 +614,10 @@ function mapProfile(row: Record<string, unknown>): ProfileRecord {
     update_interval: Number(row.update_interval || 24),
     custom_base_yaml: String(row.custom_base_yaml || ''),
     final_target: String(row.final_target || '🚀 节点选择'),
+    strip_group_emoji: Boolean(row.strip_group_emoji),
+    strip_node_emoji: Boolean(row.strip_node_emoji),
+    force_no_resolve: Boolean(row.force_no_resolve),
+    force_udp: (row.force_udp as ProfileRecord['force_udp']) || 'inherit',
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
   };

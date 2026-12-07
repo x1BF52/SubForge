@@ -8,8 +8,10 @@ import {
   listProfiles,
 } from '../db/index.js';
 import { composeProfile } from '../services/composer.js';
+import { analyzeRulePipeline, simulateRuleMatch } from '../services/ruleMatcher.js';
 
 const VALID_SORT_MODES = new Set(['none', 'region_natural', 'name_natural']);
+const VALID_UDP_MODES = new Set(['inherit', 'true', 'false']);
 
 export const profileRoutes = new Hono();
 
@@ -37,6 +39,10 @@ profileRoutes.post('/', async (c) => {
   if (!VALID_SORT_MODES.has(autoSortMode)) {
     return c.json({ error: '无效的自动排序模式' }, 400);
   }
+  const forceUdp = String(body.force_udp || 'inherit');
+  if (!VALID_UDP_MODES.has(forceUdp)) {
+    return c.json({ error: '无效的全局 UDP 模式' }, 400);
+  }
   const customBaseYaml = String(body.custom_base_yaml || '');
   if (customBaseYaml.trim()) {
     try {
@@ -63,8 +69,9 @@ profileRoutes.post('/', async (c) => {
           id, name, slug, token, enabled, source_ids, include_custom_nodes, include_chains,
           source_order, auto_sort_mode, node_order, pinned_keys, excluded_keys,
           ruleset_ids, group_ids, aggregate_userinfo, update_interval, custom_base_yaml,
-          final_target, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          final_target, strip_group_emoji, strip_node_emoji, force_no_resolve, force_udp,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -88,6 +95,10 @@ profileRoutes.post('/', async (c) => {
         Math.max(1, Math.min(720, Number(body.update_interval) || 24)),
         customBaseYaml,
         String(body.final_target || '🚀 节点选择'),
+        body.strip_group_emoji ? 1 : 0,
+        body.strip_node_emoji ? 1 : 0,
+        body.force_no_resolve ? 1 : 0,
+        forceUdp,
         now,
         now,
       );
@@ -133,6 +144,10 @@ profileRoutes.put('/:id', async (c) => {
   if (!VALID_SORT_MODES.has(autoSortMode)) {
     return c.json({ error: '无效的自动排序模式' }, 400);
   }
+  const forceUdp = body.force_udp !== undefined ? String(body.force_udp) : existing.force_udp;
+  if (!VALID_UDP_MODES.has(forceUdp)) {
+    return c.json({ error: '无效的全局 UDP 模式' }, 400);
+  }
 
   try {
     getDb()
@@ -142,7 +157,8 @@ profileRoutes.put('/:id', async (c) => {
             include_chains = ?, source_order = ?, auto_sort_mode = ?, node_order = ?,
             pinned_keys = ?, excluded_keys = ?, ruleset_ids = ?, group_ids = ?,
             aggregate_userinfo = ?, update_interval = ?, custom_base_yaml = ?,
-            final_target = ?, updated_at = ?
+            final_target = ?, strip_group_emoji = ?, strip_node_emoji = ?,
+            force_no_resolve = ?, force_udp = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
@@ -183,10 +199,32 @@ profileRoutes.put('/:id', async (c) => {
             ? 1
             : 0,
         body.update_interval !== undefined
-          ? Number(body.update_interval)
+          ? Math.max(1, Math.min(720, Number(body.update_interval) || 24))
           : existing.update_interval,
         customBaseYaml,
         body.final_target !== undefined ? String(body.final_target) : existing.final_target,
+        body.strip_group_emoji !== undefined
+          ? body.strip_group_emoji
+            ? 1
+            : 0
+          : existing.strip_group_emoji
+            ? 1
+            : 0,
+        body.strip_node_emoji !== undefined
+          ? body.strip_node_emoji
+            ? 1
+            : 0
+          : existing.strip_node_emoji
+            ? 1
+            : 0,
+        body.force_no_resolve !== undefined
+          ? body.force_no_resolve
+            ? 1
+            : 0
+          : existing.force_no_resolve
+            ? 1
+            : 0,
+        forceUdp,
         Date.now(),
         id,
       );
@@ -306,4 +344,44 @@ profileRoutes.get('/:id/preview', (c) => {
     issues: composed.issues,
     yaml: truncated ? composed.yaml.slice(0, maxChars) : composed.yaml,
   });
+});
+
+profileRoutes.get('/:id/rule-pipeline', (c) => {
+  const id = c.req.param('id');
+  const profile = getProfile(id);
+  if (!profile) return c.json({ error: '方案不存在' }, 404);
+  return c.json(analyzeRulePipeline(profile));
+});
+
+profileRoutes.post('/:id/simulate-rule', async (c) => {
+  const id = c.req.param('id');
+  const profile = getProfile(id);
+  if (!profile) return c.json({ error: '方案不存在' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    query?: string;
+    queryType?: string;
+  };
+  const query = String(body.query || '').trim();
+  if (!query) return c.json({ error: '请输入要测试的域名、IP 或进程名' }, 400);
+
+  return c.json(simulateRuleMatch(profile, query, body.queryType));
+});
+
+profileRoutes.get('/:id/export-rules', (c) => {
+  const id = c.req.param('id');
+  const profile = getProfile(id);
+  if (!profile) return c.json({ error: '方案不存在' }, 404);
+
+  const format = (c.req.query('format') || 'yaml').toLowerCase();
+  const composed = composeProfile(profile);
+  if (format === 'txt') {
+    c.header('Content-Disposition', `attachment; filename="${profile.slug}-rules.txt"`);
+    return c.text(composed.finalRules.join('\n'), 200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+    });
+  }
+  const yamlStr = yaml.dump({ rules: composed.finalRules }, { lineWidth: -1, noRefs: true });
+  c.header('Content-Disposition', `attachment; filename="${profile.slug}-rules.yaml"`);
+  return c.text(yamlStr, 200, { 'Content-Type': 'text/yaml; charset=utf-8' });
 });

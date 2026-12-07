@@ -1,19 +1,82 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref } from 'vue';
-import { ArrowDown, ArrowUp, Eye, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { computed, inject, onMounted, ref, watch } from 'vue';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  Download,
+  Eye,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-vue-next';
 import { api, formatTime } from '../api';
 import Badge from '../components/Badge.vue';
 import Modal from '../components/Modal.vue';
-import type { CustomRuleItem, ProxyGroupItem, RulesetItem } from '../types';
+import type {
+  CustomRuleItem,
+  ProfileItem,
+  ProxyGroupItem,
+  RulePipelineStage,
+  RulesetCatalogItem,
+  RulesetItem,
+  RuleSimulationResult,
+} from '../types';
 
 const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => void>('notify')!;
 
-const activeTab = ref<'rulesets' | 'custom'>('rulesets');
+const activeTab = ref<'visual' | 'rulesets' | 'custom'>('visual');
 const rulesets = ref<RulesetItem[]>([]);
 const customRules = ref<CustomRuleItem[]>([]);
 const groups = ref<ProxyGroupItem[]>([]);
+const profiles = ref<ProfileItem[]>([]);
 const syncingId = ref<string | null>(null);
 const syncingAll = ref(false);
+
+// Visual Pipeline & Simulator state
+const selectedProfileId = ref('');
+const pipelineStages = ref<RulePipelineStage[]>([]);
+const pipelineStats = ref({ totalEffectiveRules: 0, totalShadowedRules: 0 });
+const pipelineLoading = ref(false);
+const expandedShadowStage = ref<string | null>(null);
+const simQuery = ref('');
+const simLoading = ref(false);
+const simResult = ref<RuleSimulationResult | null>(null);
+
+const quickTestSamples = [
+  'api.openai.com',
+  'claude.ai',
+  'github.com',
+  'youtube.com',
+  '192.168.1.1',
+  '114.114.114.114',
+];
+
+// Preset Catalog Modal
+const catalogOpen = ref(false);
+const catalogItems = ref<RulesetCatalogItem[]>([]);
+const catalogCategory = ref('全部');
+const catalogAddingKey = ref<string | null>(null);
+const catalogTargets = ref<Record<string, string>>({});
+
+const catalogCategories = computed(() => {
+  const cats = new Set<string>(['全部']);
+  for (const item of catalogItems.value) cats.add(item.category);
+  return Array.from(cats);
+});
+
+const filteredCatalog = computed(() => {
+  if (catalogCategory.value === '全部') return catalogItems.value;
+  return catalogItems.value.filter((i) => i.category === catalogCategory.value);
+});
 
 const targetOptions = computed(() => [
   'DIRECT',
@@ -50,9 +113,11 @@ const quickRule = ref({
   comment: '',
 });
 
-// Bulk custom rules modal
+// Import custom rules modal (paste or file upload, append or replace)
 const bulkOpen = ref(false);
 const bulkText = ref('');
+const bulkMode = ref<'append' | 'replace'>('append');
+const ruleFileInput = ref<HTMLInputElement | null>(null);
 
 const ruleTypes = [
   'DOMAIN-SUFFIX',
@@ -70,18 +135,126 @@ const ruleTypes = [
 
 async function load() {
   try {
-    const [rsRes, crRes, gRes] = await Promise.all([
+    const [rsRes, crRes, gRes, pRes] = await Promise.all([
       api<{ items: RulesetItem[] }>('/api/rulesets'),
       api<{ items: CustomRuleItem[] }>('/api/custom-rules'),
       api<{ items: ProxyGroupItem[] }>('/api/groups'),
+      api<{ items: ProfileItem[] }>('/api/profiles'),
     ]);
     rulesets.value = rsRes.items;
     customRules.value = crRes.items;
     groups.value = gRes.items;
+    profiles.value = pRes.items;
+    if (!selectedProfileId.value && pRes.items.length > 0) {
+      selectedProfileId.value = pRes.items[0].id;
+    }
+    if (selectedProfileId.value) {
+      await loadPipeline();
+    }
   } catch (err) {
     notify(err instanceof Error ? err.message : '加载失败', 'error');
   }
 }
+
+async function loadPipeline() {
+  if (!selectedProfileId.value) return;
+  pipelineLoading.value = true;
+  try {
+    const res = await api<{
+      stages: RulePipelineStage[];
+      totalEffectiveRules: number;
+      totalShadowedRules: number;
+    }>(`/api/profiles/${selectedProfileId.value}/rule-pipeline`);
+    pipelineStages.value = res.stages;
+    pipelineStats.value = {
+      totalEffectiveRules: res.totalEffectiveRules,
+      totalShadowedRules: res.totalShadowedRules,
+    };
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '加载规则流水线失败', 'error');
+  } finally {
+    pipelineLoading.value = false;
+  }
+}
+
+watch(selectedProfileId, () => {
+  simResult.value = null;
+  loadPipeline();
+});
+
+async function runSimulation(sample?: string) {
+  if (sample) simQuery.value = sample;
+  const q = simQuery.value.trim();
+  if (!q || !selectedProfileId.value) return;
+  simLoading.value = true;
+  try {
+    simResult.value = await api<RuleSimulationResult>(
+      `/api/profiles/${selectedProfileId.value}/simulate-rule`,
+      { method: 'POST', body: { query: q } },
+    );
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '模拟匹配失败', 'error');
+  } finally {
+    simLoading.value = false;
+  }
+}
+
+function getSimStepForStage(stageId: string) {
+  return simResult.value?.steps.find((s) => s.stageId === stageId) || null;
+}
+
+// --- Preset Catalog ---
+
+async function openCatalog() {
+  catalogOpen.value = true;
+  try {
+    const res = await api<{ items: RulesetCatalogItem[] }>('/api/rulesets/catalog');
+    catalogItems.value = res.items;
+    const targets: Record<string, string> = {};
+    for (const item of res.items) {
+      targets[item.key] = item.defaultTarget;
+    }
+    catalogTargets.value = targets;
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '加载精选目录失败', 'error');
+  }
+}
+
+async function addFromCatalog(item: RulesetCatalogItem) {
+  catalogAddingKey.value = item.key;
+  try {
+    const target = catalogTargets.value[item.key] || item.defaultTarget;
+    const res = await api<{ sync?: { ok: boolean; ruleCount: number; error?: string } }>(
+      '/api/rulesets',
+      {
+        method: 'POST',
+        body: {
+          name: item.name,
+          url: item.url,
+          target,
+          format: item.format,
+          enabled: true,
+          use_mirror: true,
+          no_resolve: item.noResolve,
+          syncNow: true,
+        },
+      },
+    );
+    item.alreadyAdded = true;
+    if (res.sync?.ok) {
+      notify(`已添加「${item.name}」并同步 ${res.sync.ruleCount} 条规则`);
+    } else {
+      notify(`已添加「${item.name}」（同步提示：${res.sync?.error || '请稍后重试'}）`, 'info');
+    }
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '添加失败', 'error');
+  } finally {
+    catalogAddingKey.value = null;
+  }
+}
+
+// --- Remote Rulesets CRUD ---
 
 function openCreateRs() {
   editingRsId.value = null;
@@ -188,6 +361,7 @@ async function moveRs(idx: number, delta: number) {
   rulesets.value = list;
   try {
     await api('/api/rulesets/reorder', { method: 'PUT', body: { ids: list.map((x) => x.id) } });
+    await loadPipeline();
   } catch (err) {
     rulesets.value = prev;
     notify(err instanceof Error ? err.message : '排序保存失败', 'error');
@@ -216,7 +390,8 @@ async function openPreviewRs(item: RulesetItem) {
   }
 }
 
-// Custom top rules actions
+// --- Custom Rules CRUD + Import/Export ---
+
 async function addCustomRule() {
   if (!quickRule.value.payload.trim()) return;
   try {
@@ -230,19 +405,48 @@ async function addCustomRule() {
   }
 }
 
+function handleRuleFileUpload(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  file.text().then((txt) => {
+    bulkText.value = txt;
+    notify(`已读取文件「${file.name}」，请确认模式后点击导入`);
+  });
+  input.value = '';
+}
+
 async function submitBulkRules() {
+  if (!bulkText.value.trim()) {
+    notify('请粘贴规则内容或选择本地文件', 'error');
+    return;
+  }
+  if (bulkMode.value === 'replace' && !confirm('替换模式会清空现有的全部置顶自定义规则，确定继续？')) {
+    return;
+  }
   try {
-    const res = await api<{ added: number }>('/api/custom-rules/bulk', {
+    const res = await api<{ added: number; skipped: number }>('/api/custom-rules/bulk', {
       method: 'POST',
-      body: { text: bulkText.value },
+      body: { text: bulkText.value, mode: bulkMode.value },
     });
-    notify(`成功导入 ${res.added} 条置顶规则`);
+    notify(
+      `成功导入 ${res.added} 条规则${res.skipped > 0 ? `（跳过 ${res.skipped} 条无效/注释行）` : ''}`,
+    );
     bulkText.value = '';
     bulkOpen.value = false;
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '导入失败', 'error');
   }
+}
+
+function exportCustomRules(format: 'yaml' | 'txt') {
+  window.location.href = `/api/custom-rules/export?format=${format}`;
+}
+
+function exportComposedRules(format: 'yaml' | 'txt') {
+  if (!selectedProfileId.value) return;
+  window.location.href = `/api/profiles/${selectedProfileId.value}/export-rules?format=${format}`;
 }
 
 async function toggleCustomRule(item: CustomRuleItem) {
@@ -264,6 +468,7 @@ async function moveCustomRule(idx: number, delta: number) {
   customRules.value = list;
   try {
     await api('/api/custom-rules/reorder', { method: 'PUT', body: { ids: list.map((x) => x.id) } });
+    await loadPipeline();
   } catch (err) {
     customRules.value = prev;
     notify(err instanceof Error ? err.message : '排序保存失败', 'error');
@@ -286,32 +491,68 @@ onMounted(load);
   <div class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-lg font-semibold text-slate-900">规则集与置顶规则</h2>
-        <p class="text-xs text-slate-500">所有规则由服务端拉取并全量内联到 YAML（置顶规则优先，自动去重与补齐 no-resolve）。</p>
+        <h2 class="text-lg font-semibold text-slate-900">规则集与自定义规则</h2>
+        <p class="text-xs text-slate-500">支持图形化规则匹配测试、一键添加精选规则集（含去广告）及 YAML/TXT 规则导入导出。</p>
       </div>
-      <div class="flex gap-2">
-        <template v-if="activeTab === 'rulesets'">
+      <div class="flex flex-wrap gap-2">
+        <template v-if="activeTab === 'visual'">
+          <button type="button" class="btn btn-secondary btn-sm" @click="exportComposedRules('yaml')">
+            <Download class="h-3.5 w-3.5" />
+            导出完整规则 YAML
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" @click="loadPipeline">
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': pipelineLoading }" />
+            刷新流水线
+          </button>
+        </template>
+        <template v-else-if="activeTab === 'rulesets'">
+          <button type="button" class="btn btn-secondary btn-sm" @click="openCatalog">
+            <Sparkles class="h-3.5 w-3.5" />
+            精选规则集库（去广告/AI/流媒体）
+          </button>
           <button type="button" class="btn btn-secondary btn-sm" :disabled="syncingAll" @click="syncAllRs">
             <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingAll }" />
             全部拉取
           </button>
           <button type="button" class="btn btn-primary btn-sm" @click="openCreateRs">
             <Plus class="h-4 w-4" />
-            添加规则集
+            自定义 URL
           </button>
         </template>
         <template v-else>
-          <button type="button" class="btn btn-secondary btn-sm" @click="bulkOpen = true">
-            批量粘贴导入
+          <button type="button" class="btn btn-secondary btn-sm" @click="exportCustomRules('yaml')">
+            <Download class="h-3.5 w-3.5" />
+            导出 YAML
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" @click="exportCustomRules('txt')">
+            <Download class="h-3.5 w-3.5" />
+            导出 TXT
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" @click="bulkOpen = true">
+            <Upload class="h-3.5 w-3.5" />
+            导入已有规则
           </button>
         </template>
       </div>
     </div>
 
-    <div class="flex gap-1 border-b border-slate-200">
+    <!-- Tabs -->
+    <div class="flex gap-1 border-b border-slate-200 overflow-x-auto">
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium transition cursor-pointer"
+        class="border-b-2 px-4 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
+        :class="
+          activeTab === 'visual'
+            ? 'border-blue-600 text-blue-700'
+            : 'border-transparent text-slate-500 hover:text-slate-800'
+        "
+        @click="activeTab = 'visual'; loadPipeline()"
+      >
+        图形化匹配与测试
+      </button>
+      <button
+        type="button"
+        class="border-b-2 px-4 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'rulesets'
             ? 'border-blue-600 text-blue-700'
@@ -323,7 +564,7 @@ onMounted(load);
       </button>
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium transition cursor-pointer"
+        class="border-b-2 px-4 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'custom'
             ? 'border-blue-600 text-blue-700'
@@ -335,13 +576,207 @@ onMounted(load);
       </button>
     </div>
 
-    <!-- Remote Rulesets Tab -->
-    <div v-if="activeTab === 'rulesets'" class="card overflow-hidden">
+    <!-- Tab 1: Visual Pipeline & Live Hit Simulator -->
+    <div v-if="activeTab === 'visual'" class="space-y-5">
+      <!-- Simulator Input Bar -->
+      <div class="card p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-sm font-semibold text-slate-800">
+            <Search class="h-4 w-4 text-blue-600" />
+            规则命中模拟器（测一下域名/IP 会先命中哪一层）
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <span class="text-slate-500">测试方案：</span>
+            <select v-model="selectedProfileId" class="select py-1 text-xs">
+              <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }} ({{ p.slug }})</option>
+            </select>
+          </div>
+        </div>
+
+        <form class="flex flex-wrap gap-2" @submit.prevent="runSimulation()">
+          <input
+            v-model="simQuery"
+            type="text"
+            class="input flex-1 min-w-[220px] font-mono text-xs"
+            placeholder="输入域名、完整网址、IPv4/IPv6 或进程名，例如 api.openai.com 或 192.168.1.1"
+          />
+          <button type="submit" class="btn btn-primary btn-sm shrink-0" :disabled="simLoading">
+            <Play class="h-3.5 w-3.5" />
+            {{ simLoading ? '匹配中...' : '模拟匹配' }}
+          </button>
+        </form>
+
+        <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span class="text-slate-400">快捷测试：</span>
+          <button
+            v-for="s in quickTestSamples"
+            :key="s"
+            type="button"
+            class="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 cursor-pointer transition"
+            @click="runSimulation(s)"
+          >
+            {{ s }}
+          </button>
+        </div>
+
+        <!-- Simulation Result Banner -->
+        <div
+          v-if="simResult"
+          class="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2"
+        >
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <CheckCircle2 class="h-4 w-4 text-emerald-600 shrink-0" />
+            <span class="font-mono font-semibold text-slate-900">{{ simResult.query }}</span>
+            <Badge tone="neutral">{{ simResult.queryType }}</Badge>
+            <span class="text-slate-600">命中</span>
+            <Badge tone="green">{{ simResult.matchedStageName }}</Badge>
+            <code class="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 border border-emerald-200">
+              {{ simResult.matchedRule }}
+            </code>
+          </div>
+          <div v-if="simResult.routeChain.length > 0" class="flex flex-wrap items-center gap-1.5 text-xs pt-0.5">
+            <span class="text-slate-500">路由路径：</span>
+            <template v-for="(hop, i) in simResult.routeChain" :key="i">
+              <span
+                class="rounded-md px-2 py-0.5 font-medium"
+                :class="i === 0 ? 'bg-blue-600 text-white' : 'bg-white border border-slate-200 text-slate-700'"
+              >
+                {{ hop }}
+              </span>
+              <ArrowRight v-if="i < simResult.routeChain.length - 1" class="h-3.5 w-3.5 text-slate-400" />
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <!-- Visual Priority Pipeline Flow -->
+      <div class="space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div class="text-xs font-semibold text-slate-700">
+            规则自上而下执行流水线（按先后顺序短路匹配，上面命中则不再看下面）
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <Badge tone="blue">生效 {{ pipelineStats.totalEffectiveRules.toLocaleString() }} 条</Badge>
+            <Badge v-if="pipelineStats.totalShadowedRules > 0" tone="amber">
+              去重/被上层覆盖 {{ pipelineStats.totalShadowedRules.toLocaleString() }} 条
+            </Badge>
+          </div>
+        </div>
+
+        <div class="space-y-0">
+          <template v-for="(stage, idx) in pipelineStages" :key="stage.id">
+            <div
+              class="card p-3.5 transition"
+              :class="{
+                'border-emerald-400 ring-2 ring-emerald-500/20 bg-emerald-50/30':
+                  getSimStepForStage(stage.id)?.status === 'matched',
+                'opacity-45': getSimStepForStage(stage.id)?.status === 'not_reached',
+              }"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span
+                    class="flex h-6 w-6 items-center justify-center rounded-full text-xs font-semibold"
+                    :class="
+                      getSimStepForStage(stage.id)?.status === 'matched'
+                        ? 'bg-emerald-600 text-white'
+                        : stage.kind === 'custom_rules'
+                          ? 'bg-blue-600 text-white'
+                          : stage.kind === 'match'
+                            ? 'bg-slate-700 text-white'
+                            : 'bg-slate-100 text-slate-700'
+                    "
+                  >
+                    {{ idx + 1 }}
+                  </span>
+                  <span class="text-sm font-semibold text-slate-900">{{ stage.name }}</span>
+                  <Badge :tone="stage.kind === 'custom_rules' ? 'blue' : stage.kind === 'match' ? 'neutral' : 'blue'">
+                    → {{ stage.target }}
+                  </Badge>
+                  <Badge tone="neutral">生效 {{ stage.effectiveRules.toLocaleString() }} 条</Badge>
+
+                  <!-- Sim status pill -->
+                  <Badge v-if="getSimStepForStage(stage.id)?.status === 'matched'" tone="green">
+                    ✓ 在此层命中（检索第 {{ getSimStepForStage(stage.id)?.checkedCount }} 条）
+                  </Badge>
+                  <Badge v-else-if="getSimStepForStage(stage.id)?.status === 'skipped'" tone="neutral">
+                    已扫描 {{ getSimStepForStage(stage.id)?.checkedCount }} 条 · 未命中
+                  </Badge>
+                  <Badge v-else-if="getSimStepForStage(stage.id)?.status === 'not_reached'" tone="neutral">
+                    已短路跳过
+                  </Badge>
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <button
+                    v-if="stage.shadowedCount > 0"
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs text-amber-800 hover:bg-amber-100 cursor-pointer"
+                    @click="expandedShadowStage = expandedShadowStage === stage.id ? null : stage.id"
+                  >
+                    <AlertTriangle class="h-3 w-3" />
+                    {{ stage.shadowedCount }} 条被上层覆盖
+                    <ChevronDown class="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+
+              <!-- Shadowed rules detail -->
+              <div
+                v-if="expandedShadowStage === stage.id && stage.shadowedSamples.length > 0"
+                class="mt-2.5 rounded-lg border border-amber-200 bg-amber-50/50 p-2.5 text-xs space-y-1"
+              >
+                <div class="font-medium text-amber-900">以下规则因与更靠前的规则重复，已被自动去重（以上层为准）：</div>
+                <div
+                  v-for="(sh, sIdx) in stage.shadowedSamples"
+                  :key="sIdx"
+                  class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-700"
+                >
+                  <span class="truncate">{{ sh.rule }}</span>
+                  <span class="text-amber-700 shrink-0">已被「{{ sh.overriddenBy }}」优先命中</span>
+                </div>
+              </div>
+
+              <!-- Matched rule highlight or sample preview -->
+              <div
+                v-if="getSimStepForStage(stage.id)?.matchedRule"
+                class="mt-2 rounded-md border border-emerald-200 bg-white px-2.5 py-1.5 font-mono text-xs text-emerald-800"
+              >
+                命中规则：{{ getSimStepForStage(stage.id)?.matchedRule }}
+              </div>
+              <div
+                v-else-if="stage.sampleRules.length > 0 && stage.kind !== 'match'"
+                class="mt-2 flex flex-wrap gap-1.5"
+              >
+                <code
+                  v-for="(r, rIdx) in stage.sampleRules.slice(0, 3)"
+                  :key="rIdx"
+                  class="rounded bg-slate-50 border border-slate-200 px-1.5 py-0.5 font-mono text-[11px] text-slate-500 max-w-full truncate"
+                >
+                  {{ r }}
+                </code>
+                <span v-if="stage.effectiveRules > 3" class="text-[11px] text-slate-400 self-center">
+                  ...共 {{ stage.effectiveRules.toLocaleString() }} 条
+                </span>
+              </div>
+            </div>
+
+            <!-- Connector arrow between stages -->
+            <div v-if="idx < pipelineStages.length - 1" class="flex justify-center py-1">
+              <div class="h-4 w-0.5 bg-slate-200" />
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Remote Rulesets -->
+    <div v-else-if="activeTab === 'rulesets'" class="card overflow-hidden">
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
           <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
             <tr>
-              <th class="px-3 py-2.5 font-medium">顺序</th>
+              <th class="px-3 py-2.5 font-medium">优先级顺序</th>
               <th class="px-3 py-2.5 font-medium">名称</th>
               <th class="px-3 py-2.5 font-medium">命中策略</th>
               <th class="px-3 py-2.5 font-medium">缓存条数</th>
@@ -400,7 +835,7 @@ onMounted(load);
       </div>
     </div>
 
-    <!-- Custom Top Rules Tab -->
+    <!-- Tab 3: Custom Top Rules -->
     <div v-else class="space-y-4">
       <form class="card p-4 grid gap-2.5 sm:grid-cols-12 items-end" @submit.prevent="addCustomRule">
         <div class="sm:col-span-3">
@@ -433,7 +868,7 @@ onMounted(load);
 
       <div class="card overflow-hidden">
         <div v-if="customRules.length === 0" class="p-8 text-center text-sm text-slate-400">
-          暂无置顶自定义规则。置顶规则会插入到所有规则集最前面，优先级最高。
+          暂无置顶自定义规则。你可以逐条添加，或点右上角「导入已有规则」直接上传/粘贴你写好的 Clash rules。
         </div>
         <div v-else class="overflow-x-auto">
           <table class="w-full text-left text-xs">
@@ -478,6 +913,62 @@ onMounted(load);
         </div>
       </div>
     </div>
+
+    <!-- Preset Ruleset Catalog Modal -->
+    <Modal :open="catalogOpen" title="精选规则集库（一键添加）" max-width="max-w-3xl" @close="catalogOpen = false">
+      <div class="space-y-4">
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="cat in catalogCategories"
+            :key="cat"
+            type="button"
+            class="rounded-md border px-2.5 py-1 text-xs cursor-pointer transition"
+            :class="
+              catalogCategory === cat
+                ? 'border-blue-500 bg-blue-50 text-blue-700 font-medium'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+            "
+            @click="catalogCategory = cat"
+          >
+            {{ cat }}
+          </button>
+        </div>
+
+        <div class="max-h-[55vh] overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
+          <div
+            v-for="item in filteredCatalog"
+            :key="item.key"
+            class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3 hover:bg-slate-50/70"
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="text-xs font-semibold text-slate-800">{{ item.name }}</span>
+                <Badge tone="neutral">{{ item.category }}</Badge>
+              </div>
+              <div class="text-[11px] text-slate-500">{{ item.description }}</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <input
+                v-model="catalogTargets[item.key]"
+                list="rule-target-options"
+                type="text"
+                class="input w-32 py-1 text-xs"
+                :disabled="item.alreadyAdded"
+              />
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="item.alreadyAdded ? 'btn-secondary' : 'btn-primary'"
+                :disabled="item.alreadyAdded || catalogAddingKey === item.key"
+                @click="addFromCatalog(item)"
+              >
+                {{ item.alreadyAdded ? '已添加' : catalogAddingKey === item.key ? '同步中...' : '一键添加' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Modal>
 
     <!-- Ruleset Modal -->
     <Modal :open="rsModalOpen" :title="editingRsId ? '编辑规则集' : '添加远程规则集'" @close="rsModalOpen = false">
@@ -548,20 +1039,42 @@ onMounted(load);
       </div>
     </Modal>
 
-    <!-- Bulk Custom Rules Modal -->
-    <Modal :open="bulkOpen" title="批量导入置顶规则" max-width="max-w-xl" @close="bulkOpen = false">
+    <!-- Import Custom Rules Modal -->
+    <Modal :open="bulkOpen" title="导入自定义规则（支持 Clash YAML / 纯文本）" max-width="max-w-2xl" @close="bulkOpen = false">
       <div class="space-y-3">
-        <p class="text-xs text-slate-500">每行一条标准 Clash 规则，支持 # 注释：</p>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-3 text-xs">
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input v-model="bulkMode" type="radio" value="append" />
+              追加到现有规则后
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer text-rose-700">
+              <input v-model="bulkMode" type="radio" value="replace" />
+              覆盖替换现有置顶规则
+            </label>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" @click="ruleFileInput?.click()">
+            <Upload class="h-3.5 w-3.5" />
+            选择 .yaml / .txt 文件
+          </button>
+          <input
+            ref="ruleFileInput"
+            type="file"
+            accept=".yaml,.yml,.txt,.list,text/plain"
+            class="hidden"
+            @change="handleRuleFileUpload"
+          />
+        </div>
         <textarea
           v-model="bulkText"
-          rows="8"
+          rows="10"
           class="input font-mono text-xs"
-          placeholder="DOMAIN-SUFFIX,internal.corp,DIRECT # 内网&#10;DOMAIN-KEYWORD,claude,🤖 AI 服务&#10;IP-CIDR,192.168.100.0/24,DIRECT,no-resolve"
+          placeholder="支持直接粘贴 Clash 配置文件里的 rules: 块，或逐行粘贴：&#10;rules:&#10;  - DOMAIN-SUFFIX,internal.corp,DIRECT&#10;  - DOMAIN-KEYWORD,claude,🤖 AI 服务&#10;  - IP-CIDR,192.168.100.0/24,DIRECT,no-resolve"
         />
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="bulkOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="submitBulkRules">导入</button>
+        <button type="button" class="btn btn-primary" @click="submitBulkRules">开始导入</button>
       </template>
     </Modal>
 

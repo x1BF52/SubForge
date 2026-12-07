@@ -30,6 +30,9 @@ const form = ref({
   rename_rules: [] as { pattern: string; replacement: string }[],
   udp_override: 'inherit' as 'inherit' | 'true' | 'false',
   skip_cert_override: 'inherit' as 'inherit' | 'true' | 'false',
+  auto_group: true,
+  auto_group_type: 'select' as 'select' | 'url-test' | 'fallback',
+  auto_group_name: '',
   syncNow: true,
 });
 
@@ -77,6 +80,9 @@ function openCreate() {
     rename_rules: [],
     udp_override: 'inherit',
     skip_cert_override: 'inherit',
+    auto_group: true,
+    auto_group_type: 'select',
+    auto_group_name: '',
     syncNow: true,
   };
   editModalOpen.value = true;
@@ -96,6 +102,9 @@ function openEdit(item: SubscriptionItem) {
     rename_rules: item.rename_rules.map((r) => ({ pattern: r.pattern, replacement: r.replacement })),
     udp_override: item.udp_override,
     skip_cert_override: item.skip_cert_override,
+    auto_group: item.auto_group ?? true,
+    auto_group_type: (item.auto_group_type === 'load-balance' ? 'select' : item.auto_group_type) || 'select',
+    auto_group_name: item.auto_group_name || '',
     syncNow: false,
   };
   editModalOpen.value = true;
@@ -124,6 +133,9 @@ async function save() {
       rename_rules: form.value.rename_rules.filter((r) => r.pattern.trim().length > 0),
       udp_override: form.value.udp_override,
       skip_cert_override: form.value.skip_cert_override,
+      auto_group: form.value.auto_group,
+      auto_group_type: form.value.auto_group_type,
+      auto_group_name: form.value.auto_group_name,
       syncNow: form.value.syncNow,
     };
 
@@ -254,6 +266,9 @@ onMounted(load);
               <Badge v-else-if="item.last_status === 'error'" tone="red">拉取失败</Badge>
               <Badge v-else tone="amber">待同步</Badge>
               <Badge v-if="item.prefix" tone="blue">前缀: {{ item.prefix }}</Badge>
+              <Badge v-if="item.auto_group" tone="neutral">
+                独立选项卡: {{ item.auto_group_name || `✈️ ${item.name}` }} ({{ item.auto_group_type }})
+              </Badge>
             </div>
             <div class="truncate font-mono text-xs text-slate-400" :title="item.url">{{ item.url }}</div>
             <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 pt-1">
@@ -399,6 +414,27 @@ onMounted(load);
               <option value="true">强制开启</option>
               <option value="false">强制关闭</option>
             </select>
+          </div>
+        </div>
+
+        <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+          <label class="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+            <input v-model="form.auto_group" type="checkbox" class="rounded border-slate-300" />
+            在客户端中为该机场自动生成独立选项卡（策略组）
+          </label>
+          <div v-if="form.auto_group" class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs text-slate-600">选项卡名称（留空默认「✈️ 机场名」）</label>
+              <input v-model="form.auto_group_name" type="text" class="input text-xs" :placeholder="`✈️ ${form.name || '机场名'}`" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs text-slate-600">选项卡模式</label>
+              <select v-model="form.auto_group_type" class="select w-full">
+                <option value="select">手动选择 (select)</option>
+                <option value="url-test">自动测速 (url-test)</option>
+                <option value="fallback">故障转移 (fallback)</option>
+              </select>
+            </div>
           </div>
         </div>
 

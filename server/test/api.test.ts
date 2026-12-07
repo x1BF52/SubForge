@@ -101,5 +101,49 @@ describe('Auth & API Integration', () => {
       body: JSON.stringify({ rule_type: 'INVALID-RULE', payload: 'a.com', target: 'DIRECT' }),
     });
     assert.equal(res.status, 400);
+
+    // 11. Preset catalog endpoint works
+    res = await app.request('/api/rulesets/catalog', { headers: { Cookie: cookiePair } });
+    assert.equal(res.status, 200);
+    const catalog = (await res.json()) as { items: { key: string }[] };
+    assert.ok(catalog.items.length >= 15);
+
+    // 12. Import Clash YAML rules block, export, and simulate rule match
+    res = await app.request('/api/custom-rules/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        mode: 'replace',
+        text: 'rules:\n  - DOMAIN-SUFFIX,myhome.lan,DIRECT\n  - DOMAIN-KEYWORD,chatgpt,🤖 AI 服务\n',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const importRes = (await res.json()) as { added: number };
+    assert.equal(importRes.added, 2);
+
+    res = await app.request('/api/custom-rules/export?format=yaml', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+    const exportedYaml = await res.text();
+    assert.ok(exportedYaml.includes('DOMAIN-SUFFIX,myhome.lan,DIRECT'));
+
+    res = await app.request(`/api/profiles/${main.id}/rule-pipeline`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+    const pipeline = (await res.json()) as { stages: { kind: string }[] };
+    assert.equal(pipeline.stages[0].kind, 'custom_rules');
+
+    res = await app.request(`/api/profiles/${main.id}/simulate-rule`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ query: 'nas.myhome.lan' }),
+    });
+    assert.equal(res.status, 200);
+    const sim = (await res.json()) as { matched: boolean; target: string; matchedStageName: string };
+    assert.equal(sim.matched, true);
+    assert.equal(sim.target, 'DIRECT');
+    assert.equal(sim.matchedStageName, '置顶自定义规则');
   });
 });

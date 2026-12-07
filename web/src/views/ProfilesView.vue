@@ -5,7 +5,10 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  ChevronsDown,
+  ChevronsUp,
   Copy,
+  Download,
   Eye,
   EyeOff,
   FileCode2,
@@ -56,6 +59,10 @@ const form = ref({
   update_interval: 24,
   final_target: '🚀 节点选择',
   custom_base_yaml: '',
+  strip_group_emoji: false,
+  strip_node_emoji: false,
+  force_no_resolve: false,
+  force_udp: 'inherit' as 'inherit' | 'true' | 'false',
 });
 
 // QR Modal
@@ -84,8 +91,11 @@ const orderNodes = ref<ProfileNodeItem[]>([]);
 const orderSourceOrder = ref<string[]>([]);
 const orderAutoSort = ref<ProfileItem['auto_sort_mode']>('region_natural');
 const orderSearch = ref('');
+const orderSourceFilter = ref('all');
+const orderDirty = ref(false);
 const orderSaving = ref(false);
 const dragIndex = ref<number | null>(null);
+const dragOverIndex = ref<number | null>(null);
 
 const sourceLabelMap = computed(() => {
   const m = new Map<string, string>();
@@ -97,15 +107,20 @@ const sourceLabelMap = computed(() => {
 
 const filteredOrderNodes = computed(() => {
   const q = orderSearch.value.trim().toLowerCase();
+  const src = orderSourceFilter.value;
   const indexed = orderNodes.value.map((node, fullIdx) => ({ node, fullIdx }));
-  if (!q) return indexed;
-  return indexed.filter(
-    ({ node }) =>
+  return indexed.filter(({ node }) => {
+    if (src !== 'all' && node.sourceId !== src) return false;
+    if (!q) return true;
+    return (
       node.name.toLowerCase().includes(q) ||
       node.sourceName.toLowerCase().includes(q) ||
-      node.type.toLowerCase().includes(q),
-  );
+      node.type.toLowerCase().includes(q)
+    );
+  });
 });
+
+const isOrderFiltered = computed(() => Boolean(orderSearch.value.trim()) || orderSourceFilter.value !== 'all');
 
 function buildSubUrl(p: ProfileItem, format: 'mihomo' | 'base64') {
   const origin = window.location.origin;
@@ -146,6 +161,10 @@ function openCreate() {
     update_interval: 24,
     final_target: groups.value[0]?.name || 'DIRECT',
     custom_base_yaml: '',
+    strip_group_emoji: false,
+    strip_node_emoji: false,
+    force_no_resolve: false,
+    force_udp: 'inherit',
   };
   editOpen.value = true;
 }
@@ -166,6 +185,10 @@ function openEdit(p: ProfileItem) {
     update_interval: p.update_interval,
     final_target: p.final_target,
     custom_base_yaml: p.custom_base_yaml,
+    strip_group_emoji: p.strip_group_emoji,
+    strip_node_emoji: p.strip_node_emoji,
+    force_no_resolve: p.force_no_resolve,
+    force_udp: p.force_udp || 'inherit',
   };
   editOpen.value = true;
 }
@@ -237,11 +260,17 @@ async function openPreview(p: ProfileItem) {
   }
 }
 
+function exportProfileRules(p: ProfileItem) {
+  window.location.href = `/api/profiles/${p.id}/export-rules?format=yaml`;
+}
+
 // --- Node Ordering Modal Logic ---
 
 async function openOrderModal(p: ProfileItem) {
   orderProfile.value = p;
   orderSearch.value = '';
+  orderSourceFilter.value = 'all';
+  orderDirty.value = false;
   orderAutoSort.value = p.auto_sort_mode;
 
   // Build complete source priority list
@@ -272,6 +301,7 @@ function moveSourcePriority(idx: number, delta: number) {
   const [item] = list.splice(idx, 1);
   list.splice(target, 0, item);
   orderSourceOrder.value = list;
+  orderDirty.value = true;
 }
 
 function moveNodeByKey(stableKey: string, delta: number) {
@@ -282,34 +312,59 @@ function moveNodeByKey(stableKey: string, delta: number) {
   const [item] = list.splice(idx, 1);
   list.splice(target, 0, item);
   orderNodes.value = list;
+  orderDirty.value = true;
+}
+
+function moveNodeToEdge(stableKey: string, edge: 'top' | 'bottom') {
+  const idx = orderNodes.value.findIndex((n) => n.stableKey === stableKey);
+  if (idx < 0) return;
+  const list = [...orderNodes.value];
+  const [item] = list.splice(idx, 1);
+  if (edge === 'top') list.unshift(item);
+  else list.push(item);
+  orderNodes.value = list;
+  orderDirty.value = true;
 }
 
 function onDragStart(idx: number) {
   dragIndex.value = idx;
 }
 
+function onDragOver(idx: number) {
+  dragOverIndex.value = idx;
+}
+
+function onDragEnd() {
+  dragIndex.value = null;
+  dragOverIndex.value = null;
+}
+
 function onDrop(targetIdx: number) {
   if (dragIndex.value === null || dragIndex.value === targetIdx) {
     dragIndex.value = null;
+    dragOverIndex.value = null;
     return;
   }
   const list = [...orderNodes.value];
   const [moved] = list.splice(dragIndex.value, 1);
   list.splice(targetIdx, 0, moved);
   orderNodes.value = list;
+  orderDirty.value = true;
   dragIndex.value = null;
+  dragOverIndex.value = null;
 }
 
 function togglePin(node: ProfileNodeItem) {
   node.pinned = !node.pinned;
-  // Visually float pinned items to top
   const pinned = orderNodes.value.filter((n) => n.pinned);
   const rest = orderNodes.value.filter((n) => !n.pinned);
   orderNodes.value = [...pinned, ...rest];
+  orderDirty.value = true;
 }
 
 function toggleExclude(node: ProfileNodeItem) {
   node.excluded = !node.excluded;
+  orderDirty.value = true;
 }
 
 async function applyAutoSortReset() {
@@ -387,6 +442,7 @@ onMounted(load);
               <Badge :tone="p.enabled ? 'green' : 'red'">{{ p.enabled ? '已启用' : '已停用' }}</Badge>
               <Badge v-if="p.node_order.length > 0" tone="blue">已自定义节点序</Badge>
               <Badge v-if="p.excluded_keys.length > 0" tone="amber">排除 {{ p.excluded_keys.length }} 节点</Badge>
+              <Badge v-if="p.strip_group_emoji || p.strip_node_emoji" tone="neutral">去 Emoji</Badge>
             </div>
             <div class="font-mono text-xs text-slate-400 break-all">
               {{ buildSubUrl(p, 'mihomo') }}
@@ -409,6 +465,9 @@ onMounted(load);
             <button type="button" class="btn btn-secondary btn-sm" @click="openPreview(p)">
               <FileCode2 class="h-3.5 w-3.5" />
               预览校验
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" title="导出完整规则 YAML" @click="exportProfileRules(p)">
+              <Download class="h-3.5 w-3.5" />
             </button>
             <button type="button" class="btn btn-secondary btn-sm" title="重置 Token" @click="resetToken(p)">
               <KeyRound class="h-3.5 w-3.5" />
@@ -435,8 +494,8 @@ onMounted(load);
     <!-- Node Ordering Modal -->
     <Modal
       :open="orderOpen"
-      :title="orderProfile ? `${orderProfile.name} · 节点排序与管理` : '节点排序'"
-      max-width="max-w-4xl"
+      :title="orderProfile ? `${orderProfile.name} · 拖拽调整节点顺序` : '节点排序'"
+      max-width="max-w-5xl"
       @close="orderOpen = false"
     >
       <div class="space-y-4">
@@ -490,10 +549,11 @@ onMounted(load);
         </div>
 
         <!-- Tier 3: Manual Drag & Drop list -->
-        <div class="space-y-2">
+        <div class="space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="text-xs font-semibold text-slate-700">
-              第三层：节点级拖拽排序（共 {{ orderNodes.length }} 个，有效 {{ orderNodes.filter((n) => !n.excluded).length }} 个）
+            <div class="flex items-center gap-2 text-xs font-semibold text-slate-700">
+              <span>第三层：直接拖拽调整节点位置（共 {{ orderNodes.length }} 个，有效 {{ orderNodes.filter((n) => !n.excluded).length }} 个）</span>
+              <Badge v-if="orderDirty" tone="amber">顺序已修改 · 请保存</Badge>
             </div>
             <input
               v-model="orderSearch"
@@ -503,28 +563,55 @@ onMounted(load);
             />
           </div>
 
+          <!-- Source quick filter chips -->
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              class="rounded-md border px-2 py-0.5 cursor-pointer transition"
+              :class="orderSourceFilter === 'all' ? 'border-blue-500 bg-blue-50 text-blue-700 font-medium' : 'border-slate-200 bg-white text-slate-600'"
+              @click="orderSourceFilter = 'all'"
+            >
+              全部
+            </button>
+            <button
+              v-for="srcId in orderSourceOrder"
+              :key="srcId"
+              type="button"
+              class="rounded-md border px-2 py-0.5 cursor-pointer transition"
+              :class="orderSourceFilter === srcId ? 'border-blue-500 bg-blue-50 text-blue-700 font-medium' : 'border-slate-200 bg-white text-slate-600'"
+              @click="orderSourceFilter = srcId"
+            >
+              {{ sourceLabelMap.get(srcId) || srcId }}
+            </button>
+            <span v-if="isOrderFiltered" class="text-[11px] text-slate-400 ml-1">
+              （筛选状态下已暂停拖拽，可使用右侧快捷按钮调整实际位置）
+            </span>
+          </div>
+
           <div v-if="orderNodes.length === 0" class="rounded-lg border border-slate-200 p-8 text-center text-xs text-slate-400">
             当前方案没有节点，请先同步机场订阅或添加自建节点。
           </div>
 
-          <div v-else class="max-h-[45vh] overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
+          <div v-else class="max-h-[56vh] overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
             <div
               v-for="{ node, fullIdx } in filteredOrderNodes"
               :key="node.stableKey"
-              :draggable="!orderSearch.trim()"
-              class="flex items-center justify-between gap-2 px-3 py-2 text-xs transition hover:bg-slate-50"
+              :draggable="!isOrderFiltered"
+              class="flex items-center justify-between gap-2 px-3 py-2 text-xs transition hover:bg-slate-50 select-none"
               :class="{
                 'bg-blue-50/40': node.pinned,
-                'opacity-45 bg-slate-50': node.excluded,
-                'cursor-grab': !orderSearch.trim(),
+                'opacity-45 bg-slate-50': node.excluded || dragIndex === fullIdx,
+                'cursor-grab active:cursor-grabbing': !isOrderFiltered,
+                'border-t-2 !border-t-blue-500 bg-blue-50/30': dragOverIndex === fullIdx && dragIndex !== fullIdx,
               }"
               @dragstart="onDragStart(fullIdx)"
-              @dragover.prevent
+              @dragover.prevent="onDragOver(fullIdx)"
+              @dragend="onDragEnd"
               @drop="onDrop(fullIdx)"
             >
               <div class="flex items-center gap-2 min-w-0 flex-1">
-                <GripVertical v-if="!orderSearch.trim()" class="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                <span class="w-6 shrink-0 text-right font-mono text-[11px] text-slate-400">{{ fullIdx + 1 }}</span>
+                <GripVertical v-if="!isOrderFiltered" class="h-4 w-4 shrink-0 text-slate-400" />
+                <span class="w-7 shrink-0 text-right font-mono text-[11px] text-slate-400">#{{ fullIdx + 1 }}</span>
                 <span class="truncate font-medium text-slate-800" :class="{ 'line-through': node.excluded }">
                   {{ node.name }}
                 </span>
@@ -535,12 +622,12 @@ onMounted(load);
                 </span>
               </div>
 
-              <div class="flex items-center gap-1 shrink-0">
+              <div class="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
                   class="rounded p-1 hover:bg-slate-200/70 cursor-pointer"
                   :class="node.pinned ? 'text-blue-600' : 'text-slate-400'"
-                  title="置顶"
+                  title="置顶锁定（刷新保持最前）"
                   @click="togglePin(node)"
                 >
                   <Pin class="h-3.5 w-3.5" />
@@ -558,7 +645,15 @@ onMounted(load);
                 <button
                   type="button"
                   class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
-                  title="上移"
+                  title="移到最顶"
+                  @click="moveNodeToEdge(node.stableKey, 'top')"
+                >
+                  <ChevronsUp class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                  title="上移一位"
                   @click="moveNodeByKey(node.stableKey, -1)"
                 >
                   <ArrowUp class="h-3.5 w-3.5" />
@@ -566,10 +661,18 @@ onMounted(load);
                 <button
                   type="button"
                   class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
-                  title="下移"
+                  title="下移一位"
                   @click="moveNodeByKey(node.stableKey, 1)"
                 >
                   <ArrowDown class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                  title="移到最底"
+                  @click="moveNodeToEdge(node.stableKey, 'bottom')"
+                >
+                  <ChevronsDown class="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
@@ -673,6 +776,33 @@ onMounted(load);
             <input v-model="form.enabled" type="checkbox" class="rounded border-slate-300" />
             允许客户端拉取
           </label>
+        </div>
+
+        <!-- Output Tweaks Panel -->
+        <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+          <div class="text-xs font-semibold text-slate-700">输出微调开关（Emoji / 协议 / 规则行为）</div>
+          <div class="grid gap-2.5 sm:grid-cols-2">
+            <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input v-model="form.strip_group_emoji" type="checkbox" class="rounded border-slate-300" />
+              去除策略组名称中的 Emoji（自动同步改写所有引用）
+            </label>
+            <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input v-model="form.strip_node_emoji" type="checkbox" class="rounded border-slate-300" />
+              去除所有节点名称中的 Emoji / 国旗图标
+            </label>
+            <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input v-model="form.force_no_resolve" type="checkbox" class="rounded border-slate-300" />
+              强制给全部 IP 规则附加 no-resolve
+            </label>
+            <div class="flex items-center gap-2 text-xs text-slate-700">
+              <span class="shrink-0">全局 UDP：</span>
+              <select v-model="form.force_udp" class="select py-1 text-xs flex-1">
+                <option value="inherit">按各节点/机场原样</option>
+                <option value="true">全部强制开启 (udp: true)</option>
+                <option value="false">全部强制关闭 (udp: false)</option>
+              </select>
+            </div>
+          </div>
         </div>
 
         <div>

@@ -203,7 +203,8 @@ export function destroySession(sessionId: string | undefined): void {
 
 export function attachSessionCookie(c: Context, sessionId: string, maxAgeSec: number): void {
   const proto = config.trustProxy ? c.req.header('x-forwarded-proto') || '' : '';
-  const isSecure = config.cookieSecure || proto.toLowerCase() === 'https';
+  const nativeTls = Boolean(config.tlsCertFile && config.tlsKeyFile);
+  const isSecure = config.cookieSecure || nativeTls || proto.toLowerCase() === 'https';
   setCookie(c, SESSION_COOKIE_NAME, sessionId, {
     httpOnly: true,
     sameSite: 'Lax',

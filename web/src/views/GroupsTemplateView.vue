@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { inject, onMounted, ref } from 'vue';
-import { ArrowDown, ArrowUp, Pencil, Plus, RotateCcw, Save, Trash2 } from 'lucide-vue-next';
+import { ArrowDown, ArrowUp, Pencil, Plus, RotateCcw, Save, Sparkles, Trash2 } from 'lucide-vue-next';
 import { api } from '../api';
 import Badge from '../components/Badge.vue';
 import Modal from '../components/Modal.vue';
@@ -17,6 +17,87 @@ const savingYaml = ref(false);
 
 const modalOpen = ref(false);
 const editingId = ref<string | null>(null);
+
+// Quick keyword tab modal (e.g. 家宽 / 专线 / 低倍率)
+const kwModalOpen = ref(false);
+const kwForm = ref({
+  name: '🏠 家宽节点',
+  keywords: '家宽, 住宅, ISP, 家用, Home, Residential',
+  type: 'select' as 'select' | 'url-test' | 'fallback',
+  attachToMain: true,
+});
+
+const kwPresets = [
+  { label: '🏠 家宽', name: '🏠 家宽节点', keywords: '家宽, 住宅, ISP, 家用, Home, Residential' },
+  { label: '⚡ 专线 / IEPL', name: '⚡ 专线节点', keywords: 'IEPL, IPLC, 专线, BGP, 精品' },
+  { label: '📉 低倍率', name: '📉 低倍率节点', keywords: '0.1, 0.2, 0.5, 低倍, 免费, 公益' },
+  { label: '🤖 AI 专用', name: '🤖 AI 专用', keywords: 'GPT, OpenAI, AI, 家宽, 住宅, 原生' },
+  { label: '🎬 流媒体解锁', name: '🎬 流媒体解锁', keywords: 'NF, Netflix, 流媒体, 解锁, 原生' },
+];
+
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function openKwModal() {
+  kwForm.value = {
+    name: '🏠 家宽节点',
+    keywords: '家宽, 住宅, ISP, 家用, Home, Residential',
+    type: 'select',
+    attachToMain: true,
+  };
+  kwModalOpen.value = true;
+}
+
+function applyKwPreset(p: { name: string; keywords: string }) {
+  kwForm.value.name = p.name;
+  kwForm.value.keywords = p.keywords;
+}
+
+async function createKeywordTab() {
+  const name = kwForm.value.name.trim();
+  const tokens = kwForm.value.keywords
+    .split(/[,，|\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!name || tokens.length === 0) {
+    notify('请填写选项卡名称和至少一个匹配关键词', 'error');
+    return;
+  }
+  const regex = tokens.map(escapeRegexLiteral).join('|');
+  try {
+    await api('/api/groups', {
+      method: 'POST',
+      body: {
+        name,
+        type: kwForm.value.type,
+        include_all_proxies: true,
+        include_sources: [],
+        filter_regex: regex,
+        exclude_regex: '',
+        static_proxies: [],
+        enabled: true,
+      },
+    });
+    // Optionally attach the new keyword tab into the first select group
+    if (kwForm.value.attachToMain) {
+      const mainGroup = groups.value.find((g) => g.enabled && g.type === 'select');
+      if (mainGroup && !mainGroup.static_proxies.includes(name)) {
+        const nextStatic = [...mainGroup.static_proxies];
+        nextStatic.splice(Math.min(2, nextStatic.length), 0, name);
+        await api(`/api/groups/${mainGroup.id}`, {
+          method: 'PUT',
+          body: { static_proxies: nextStatic },
+        });
+      }
+    }
+    notify(`已创建自定义关键词选项卡「${name}」`);
+    kwModalOpen.value = false;
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '创建失败', 'error');
+  }
+}
 const form = ref({
   name: '',
   type: 'select' as ProxyGroupItem['type'],
@@ -191,11 +272,17 @@ onMounted(load);
         <h2 class="text-lg font-semibold text-slate-900">策略组与基础模板</h2>
         <p class="text-xs text-slate-500">可视化管理策略组筛选逻辑，并自定义 Mihomo 的 DNS / Sniffer / 全局基础配置。</p>
       </div>
-      <div class="flex gap-2">
-        <button v-if="activeTab === 'groups'" type="button" class="btn btn-primary btn-sm" @click="openCreate">
-          <Plus class="h-4 w-4" />
-          新建策略组
-        </button>
+      <div class="flex flex-wrap gap-2">
+        <template v-if="activeTab === 'groups'">
+          <button type="button" class="btn btn-secondary btn-sm" @click="openKwModal">
+            <Sparkles class="h-3.5 w-3.5" />
+            快捷关键词选项卡（如家宽）
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" @click="openCreate">
+            <Plus class="h-4 w-4" />
+            新建策略组
+          </button>
+        </template>
         <template v-else>
           <button type="button" class="btn btn-secondary btn-sm" @click="resetTemplate">
             <RotateCcw class="h-3.5 w-3.5" />
@@ -424,6 +511,67 @@ onMounted(load);
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="modalOpen = false">取消</button>
         <button type="button" class="btn btn-primary" @click="saveGroup">保存</button>
+      </template>
+    </Modal>
+
+    <!-- Quick Keyword Tab Modal (e.g. 家宽) -->
+    <Modal :open="kwModalOpen" title="新建自定义匹配选项卡" max-width="max-w-lg" @close="kwModalOpen = false">
+      <div class="space-y-4">
+        <p class="text-xs text-slate-500">
+          无需手写正则，直接填想要匹配的字符关键词，自动把所有机场和自建节点中命中的节点聚合成一个独立选项卡。
+        </p>
+
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-700">常用预设模板（点击填充）</label>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="p in kwPresets"
+              :key="p.label"
+              type="button"
+              class="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700 hover:border-blue-400 hover:bg-blue-50 hover:text-blue-700 cursor-pointer transition"
+              @click="applyKwPreset(p)"
+            >
+              {{ p.label }}
+            </button>
+          </div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">选项卡名称 *</label>
+            <input v-model="kwForm.name" type="text" class="input" placeholder="例如：🏠 家宽节点" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">选项卡模式</label>
+            <select v-model="kwForm.type" class="select w-full">
+              <option value="select">手动选择 (select)</option>
+              <option value="url-test">自动测速 (url-test)</option>
+              <option value="fallback">故障转移 (fallback)</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-700">匹配字符关键词（用逗号或 | 分隔） *</label>
+          <textarea
+            v-model="kwForm.keywords"
+            rows="3"
+            class="input text-xs"
+            placeholder="家宽, 住宅, ISP, 家用"
+          />
+          <p class="mt-1 text-[11px] text-slate-400">
+            只要节点名称包含其中任意一个词就会被纳入此选项卡；无命中节点时自动隐藏，不产生空组。
+          </p>
+        </div>
+
+        <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+          <input v-model="kwForm.attachToMain" type="checkbox" class="rounded border-slate-300" />
+          自动挂载到主选择策略组（如「🚀 节点选择」）中
+        </label>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="kwModalOpen = false">取消</button>
+        <button type="button" class="btn btn-primary" @click="createKeywordTab">创建选项卡</button>
       </template>
     </Modal>
   </div>

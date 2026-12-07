@@ -5,6 +5,7 @@ import { processSubscriptionNodes } from '../services/composer.js';
 import { syncAllSubscriptions, syncSubscription } from '../services/sync.js';
 
 const VALID_OVERRIDES = new Set(['inherit', 'true', 'false']);
+const VALID_GROUP_TYPES = new Set(['select', 'url-test', 'fallback', 'load-balance']);
 
 function sanitizeRenameRules(raw: unknown) {
   if (!Array.isArray(raw)) return [];
@@ -55,8 +56,12 @@ subscriptionRoutes.post('/', async (c) => {
 
   const udpOverride = String(body.udp_override || 'inherit');
   const skipCertOverride = String(body.skip_cert_override || 'inherit');
+  const autoGroupType = String(body.auto_group_type || 'select');
   if (!VALID_OVERRIDES.has(udpOverride) || !VALID_OVERRIDES.has(skipCertOverride)) {
     return c.json({ error: '无效的覆写选项' }, 400);
+  }
+  if (!VALID_GROUP_TYPES.has(autoGroupType)) {
+    return c.json({ error: '无效的机场策略组类型' }, 400);
   }
 
   getDb()
@@ -64,8 +69,9 @@ subscriptionRoutes.post('/', async (c) => {
       INSERT INTO subscriptions (
         id, name, url, enabled, user_agent, fetch_proxy, prefix,
         include_regex, exclude_regex, rename_rules, udp_override, skip_cert_override,
+        auto_group, auto_group_type, auto_group_name,
         sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       id,
@@ -80,6 +86,9 @@ subscriptionRoutes.post('/', async (c) => {
       JSON.stringify(sanitizeRenameRules(body.rename_rules)),
       udpOverride,
       skipCertOverride,
+      body.auto_group === false ? 0 : 1,
+      autoGroupType,
+      String(body.auto_group_name || '').trim(),
       maxOrderRow.m + 1,
       now,
       now,
@@ -127,8 +136,13 @@ subscriptionRoutes.put('/:id', async (c) => {
     body.skip_cert_override !== undefined
       ? String(body.skip_cert_override)
       : existing.skip_cert_override;
+  const autoGroupType =
+    body.auto_group_type !== undefined ? String(body.auto_group_type) : existing.auto_group_type;
   if (!VALID_OVERRIDES.has(udpOverride) || !VALID_OVERRIDES.has(skipCertOverride)) {
     return c.json({ error: '无效的覆写选项' }, 400);
+  }
+  if (!VALID_GROUP_TYPES.has(autoGroupType)) {
+    return c.json({ error: '无效的机场策略组类型' }, 400);
   }
 
   getDb()
@@ -136,7 +150,9 @@ subscriptionRoutes.put('/:id', async (c) => {
       UPDATE subscriptions
       SET name = ?, url = ?, enabled = ?, user_agent = ?, fetch_proxy = ?, prefix = ?,
           include_regex = ?, exclude_regex = ?, rename_rules = ?,
-          udp_override = ?, skip_cert_override = ?, updated_at = ?
+          udp_override = ?, skip_cert_override = ?,
+          auto_group = ?, auto_group_type = ?, auto_group_name = ?,
+          updated_at = ?
       WHERE id = ?
     `)
     .run(
@@ -155,6 +171,11 @@ subscriptionRoutes.put('/:id', async (c) => {
       ),
       udpOverride,
       skipCertOverride,
+      body.auto_group !== undefined ? (body.auto_group ? 1 : 0) : existing.auto_group ? 1 : 0,
+      autoGroupType,
+      body.auto_group_name !== undefined
+        ? String(body.auto_group_name).trim()
+        : existing.auto_group_name,
       Date.now(),
       id,
     );
