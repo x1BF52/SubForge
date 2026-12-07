@@ -1,6 +1,13 @@
 services:
   subforge:
-    build: .
+    # 推荐直接拉取 GitHub Actions 预构建的多架构镜像（省去国内机本地构建开销）：
+    # image: ghcr.io/x1bf52/subforge:latest
+    build:
+      context: .
+      args:
+        # 国内机器本地构建可按需通过 .env 指定镜像源（默认官方源）：
+        NODE_IMAGE: ${NODE_IMAGE:-node:24-alpine}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
     container_name: subforge
     restart: unless-stopped
     init: true
@@ -22,8 +29,8 @@ services:
     volumes:
       # 默认使用命名卷，自动继承镜像内 node (UID 1000) 权限。
       - subforge-data:/app/data
-      # 如需原生 HTTPS，取消下面注释并配置 .env 中的 TLS_CERT_FILE / TLS_KEY_FILE：
-      # - /path/to/your/certs:/app/certs:ro
+      # 如需原生 HTTPS（包括使用 scripts/gen-self-signed-cert.sh 生成的自签证书），取消下面注释并在 .env 配置 TLS_CERT_FILE / TLS_KEY_FILE：
+      # - ./certs:/app/certs:ro
 
 volumes:
   subforge-data:

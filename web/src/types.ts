@@ -83,6 +83,7 @@ export interface CustomRuleItem {
   payload: string;
   target: string;
   no_resolve: boolean;
+  position: 'top' | 'bottom';
   comment: string;
   enabled: boolean;
   sort_order: number;
@@ -130,6 +131,7 @@ export interface ProfileItem {
   strip_node_emoji: boolean;
   force_no_resolve: boolean;
   force_udp: 'inherit' | 'true' | 'false';
+  dedupe_nodes: boolean;
 }
 
 export interface ProfileNodeItem {
@@ -209,5 +211,6 @@ export interface RuleSimulationResult {
   matchedRule: string;
   target: string;
   routeChain: string[];
+  skippedDynamicCount: number;
   steps: RuleSimulationStep[];
 }

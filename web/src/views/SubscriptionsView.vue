@@ -166,12 +166,20 @@ async function save() {
 async function syncOne(item: SubscriptionItem) {
   syncingId.value = item.id;
   try {
-    const res = await api<{ ok: boolean; nodeCount: number; detectedFormat?: string; error?: string }>(
-      `/api/subscriptions/${item.id}/sync`,
-      { method: 'POST' },
-    );
+    const res = await api<{
+      ok: boolean;
+      nodeCount: number;
+      addedCount?: number;
+      removedCount?: number;
+      detectedFormat?: string;
+      error?: string;
+    }>(`/api/subscriptions/${item.id}/sync`, { method: 'POST' });
     if (res.ok) {
-      notify(`${item.name} 同步成功：${res.nodeCount} 个节点 (${res.detectedFormat})`);
+      const diffParts: string[] = [];
+      if (res.addedCount) diffParts.push(`+${res.addedCount} 新增`);
+      if (res.removedCount) diffParts.push(`-${res.removedCount} 下线`);
+      const diffText = diffParts.length > 0 ? `（${diffParts.join('，')}）` : '';
+      notify(`${item.name} 同步成功：${res.nodeCount} 个节点${diffText}`);
     } else {
       notify(`${item.name} 同步失败（已保留缓存）：${res.error}`, 'error');
     }

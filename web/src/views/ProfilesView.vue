@@ -9,6 +9,7 @@ import {
   ChevronsUp,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FileCode2,
@@ -63,11 +64,13 @@ const form = ref({
   strip_node_emoji: false,
   force_no_resolve: false,
   force_udp: 'inherit' as 'inherit' | 'true' | 'false',
+  dedupe_nodes: false,
 });
 
 // QR Modal
 const qrOpen = ref(false);
 const qrTitle = ref('');
+const qrProfileName = ref('');
 const qrMihomoUrl = ref('');
 const qrBase64Url = ref('');
 
@@ -128,6 +131,10 @@ function buildSubUrl(p: ProfileItem, format: 'mihomo' | 'base64') {
   return `${origin}/sub/${p.token}/${p.slug}.${ext}`;
 }
 
+function buildClashDeepLink(p: ProfileItem) {
+  return `clash://install-config?url=${encodeURIComponent(buildSubUrl(p, 'mihomo'))}&name=${encodeURIComponent(p.name)}`;
+}
+
 async function load() {
   try {
     const [pRes, sRes, gRes, rRes] = await Promise.all([
@@ -165,6 +172,7 @@ function openCreate() {
     strip_node_emoji: false,
     force_no_resolve: false,
     force_udp: 'inherit',
+    dedupe_nodes: false,
   };
   editOpen.value = true;
 }
@@ -189,6 +197,7 @@ function openEdit(p: ProfileItem) {
     strip_node_emoji: p.strip_node_emoji,
     force_no_resolve: p.force_no_resolve,
     force_udp: p.force_udp || 'inherit',
+    dedupe_nodes: p.dedupe_nodes,
   };
   editOpen.value = true;
 }
@@ -244,6 +253,7 @@ async function copyLink(p: ProfileItem, format: 'mihomo' | 'base64') {
 
 function openQr(p: ProfileItem) {
   qrTitle.value = `${p.name} · 订阅链接与二维码`;
+  qrProfileName.value = p.name;
   qrMihomoUrl.value = buildSubUrl(p, 'mihomo');
   qrBase64Url.value = buildSubUrl(p, 'base64');
   qrOpen.value = true;
@@ -454,6 +464,10 @@ onMounted(load);
               <Copy class="h-3.5 w-3.5" />
               复制 Mihomo 链接
             </button>
+            <a :href="buildClashDeepLink(p)" class="btn btn-secondary btn-sm" title="一键拉起 Clash / Mihomo 客户端导入">
+              <ExternalLink class="h-3.5 w-3.5" />
+              一键导入
+            </a>
             <button type="button" class="btn btn-secondary btn-sm" @click="openQr(p)">
               <QrCode class="h-3.5 w-3.5" />
               二维码 / Base64
@@ -794,7 +808,11 @@ onMounted(load);
               <input v-model="form.force_no_resolve" type="checkbox" class="rounded border-slate-300" />
               强制给全部 IP 规则附加 no-resolve
             </label>
-            <div class="flex items-center gap-2 text-xs text-slate-700">
+            <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input v-model="form.dedupe_nodes" type="checkbox" class="rounded border-slate-300" />
+              按协议+地址+端口自动去重重复节点
+            </label>
+            <div class="flex items-center gap-2 text-xs text-slate-700 sm:col-span-2">
               <span class="shrink-0">全局 UDP：</span>
               <select v-model="form.force_udp" class="select py-1 text-xs flex-1">
                 <option value="inherit">按各节点/机场原样</option>
@@ -861,6 +879,7 @@ onMounted(load);
     <QrModal
       :open="qrOpen"
       :title="qrTitle"
+      :profile-name="qrProfileName"
       :mihomo-url="qrMihomoUrl"
       :base64-url="qrBase64Url"
       @close="qrOpen = false"

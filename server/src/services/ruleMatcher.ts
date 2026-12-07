@@ -72,6 +72,19 @@ function matchCidr(ip: string, cidr: string, version: 4 | 6): boolean {
   return (targetVal >> shift) === (netVal >> shift);
 }
 
+const DYNAMIC_CONTEXT_RULE_TYPES = new Set([
+  'GEOIP',
+  'GEOSITE',
+  'IP-ASN',
+  'DST-PORT',
+  'SRC-PORT',
+  'IN-PORT',
+  'SRC-IP-CIDR',
+  'NETWORK',
+  'UID',
+  'DSCP',
+]);
+
 function matchesRule(
   ruleType: string,
   payload: string,
@@ -164,16 +177,16 @@ function buildStages(
   const stages: InternalStage[] = [];
 
   // Stage 1: Top custom rules
-  const enabledCustom = data.customRules.filter(
-    (cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH',
+  const enabledTopCustom = data.customRules.filter(
+    (cr) => cr.enabled && cr.position !== 'bottom' && cr.rule_type.toUpperCase() !== 'MATCH',
   );
-  if (enabledCustom.length > 0) {
+  if (enabledTopCustom.length > 0) {
     stages.push({
       id: 'stage_custom_rules',
       kind: 'custom_rules',
       name: '置顶自定义规则',
       target: '按规则指定',
-      rules: enabledCustom.map((cr) => {
+      rules: enabledTopCustom.map((cr) => {
         const target = mapTarget(cr.target);
         const formatted = `${cr.rule_type.toUpperCase()},${cr.payload},${target}${cr.no_resolve ? ',no-resolve' : ''}`;
         return {
@@ -213,6 +226,29 @@ function buildStages(
       name: rs.name,
       target,
       rules,
+    });
+  }
+
+  // Stage N+1: Bottom custom rules (after rulesets, right before MATCH)
+  const enabledBottomCustom = data.customRules.filter(
+    (cr) => cr.enabled && cr.position === 'bottom' && cr.rule_type.toUpperCase() !== 'MATCH',
+  );
+  if (enabledBottomCustom.length > 0) {
+    stages.push({
+      id: 'stage_custom_rules_bottom',
+      kind: 'custom_rules',
+      name: '兜底前自定义规则',
+      target: '按规则指定',
+      rules: enabledBottomCustom.map((cr) => {
+        const target = mapTarget(cr.target);
+        const formatted = `${cr.rule_type.toUpperCase()},${cr.payload},${target}${cr.no_resolve ? ',no-resolve' : ''}`;
+        return {
+          ruleType: cr.rule_type.toUpperCase(),
+          payload: cr.payload,
+          target,
+          formatted,
+        };
+      }),
     });
   }
 
@@ -375,6 +411,7 @@ export function simulateRuleMatch(
   let matchedStageName = '';
   let matchedRule = '';
   let target = '';
+  let skippedDynamicCount = 0;
 
   for (const stage of stages) {
     if (matched) {
@@ -410,6 +447,10 @@ export function simulateRuleMatch(
     let hit: StageRuleEntry | null = null;
     for (const r of stage.rules) {
       checked++;
+      if (DYNAMIC_CONTEXT_RULE_TYPES.has(r.ruleType)) {
+        skippedDynamicCount++;
+        continue;
+      }
       if (matchesRule(r.ruleType, r.payload, query, queryType)) {
         hit = r;
         break;
@@ -449,6 +490,7 @@ export function simulateRuleMatch(
     matchedRule,
     target,
     routeChain: target ? resolveRouteChain(target, composed) : [],
+    skippedDynamicCount,
     steps,
   };
 }

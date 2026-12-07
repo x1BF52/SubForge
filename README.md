@@ -34,8 +34,8 @@
 
 ### 5. 多方案输出、微调开关与配置校验
 - 支持创建多个输出方案（如主力全量、手机精简），各自绑定来源、规则集、节点顺序与独立高熵订阅 Token。
-- **输出微调开关**：支持一键去除策略组 Emoji（自动同步改写所有规则与 `dialer-proxy` 引用不出错）、一键去除节点名 Emoji、强制 IP 规则加 `no-resolve`、全局 UDP 覆写。
-- 同时提供 **Mihomo YAML**（`/sub/<token>/<slug>.yaml`）与 **Base64 纯节点**（`/sub/<token>/<slug>.txt`）订阅地址，并内置二维码弹窗。
+- **输出微调开关**：支持一键去除策略组 Emoji（自动同步改写所有规则与 `dialer-proxy` 引用不出错）、一键去除节点名 Emoji、强制 IP 规则加 `no-resolve`、全局 UDP 覆写、按 `协议+服务器+端口` 自动去重重复节点。
+- **一键导入客户端 & 极速缓存**：同时提供 **Mihomo YAML**（`/sub/<token>/<slug>.yaml`）、**Base64 纯节点**（`/sub/<token>/<slug>.txt`）、二维码弹窗及 **`clash://install-config` 一键拉起客户端导入**；内置按配置版本自动失效的内存缓存 + `ETag / 304 Not Modified`，多设备刷新零重复开销。
 - 合成时自动进行策略组 + 链式代理统一有向图 DFS 破环、代理与策略组命名冲突消解、失效 `dialer-proxy` 清理与空组剪枝，提供网页实时预览与校验提示。
 
 ### 6. 安全与运维设计
@@ -55,13 +55,27 @@ cd SubForge
 cp .env.example .env
 ```
 
-建议编辑 `.env` 设置 `ADMIN_PASSWORD`（若留空，首次启动后执行 `docker logs subforge` 获取一次性初始化口令 `First-time setup token`）：
-
+### 方式 A：直接拉取预构建镜像（推荐，零本地编译开销）
+GitHub Actions 已自动构建 `linux/amd64` 与 `linux/arm64` 多架构镜像至 `ghcr.io/x1bf52/subforge:latest`。取消 `docker-compose.yml` 中 `image:` 行注释并注释 `build:` 即可：
 ```bash
+docker compose pull && docker compose up -d
+```
+
+### 方式 B：本地构建（国内机支持镜像源）
+国内机器如需本地构建，可在 `.env` 中指定国内源避免超时：
+```bash
+# 可选：国内 Docker/NPM 镜像加速
+NPM_REGISTRY=https://registry.npmmirror.com
+# NODE_IMAGE=docker.m.daocloud.io/library/node:24-alpine
+
 docker compose up -d --build
 ```
 
-启动后访问 `http://<你的服务器IP>:8787` 即可进入管理后台。
+### 一键自签 HTTPS 证书（无域名直接开 HTTPS）
+```bash
+sh scripts/gen-self-signed-cert.sh ./certs 你的服务器IP
+```
+然后在 `.env` 中配置 `TLS_CERT_FILE=/app/certs/fullchain.pem` 与 `TLS_KEY_FILE=/app/certs/privkey.pem`，取消 `docker-compose.yml` 中 `./certs:/app/certs:ro` 挂载注释并重启容器，即可直接通过 `https://<IP>:8787` 访问。
 
 > **持久化数据卷说明**  
 > `docker-compose.yml` 默认使用 Docker 命名卷 `subforge-data:/app/data`，自动继承容器内非 root 用户 `node` (UID 1000) 权限。若希望挂载宿主机本地目录（如 `./data:/app/data`），请先在宿主机执行：

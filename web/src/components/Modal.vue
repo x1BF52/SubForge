@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { onMounted, onUnmounted } from 'vue';
 import { X } from 'lucide-vue-next';
 
-defineProps<{
+const props = defineProps<{
   open: boolean;
   title: string;
   maxWidth?: string;
@@ -10,6 +11,15 @@ defineProps<{
 const emit = defineEmits<{
   close: [];
 }>();
+
+function onKeydown(e: KeyboardEvent) {
+  if (props.open && e.key === 'Escape') {
+    emit('close');
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onUnmounted(() => window.removeEventListener('keydown', onKeydown));
 </script>
 
 <template>

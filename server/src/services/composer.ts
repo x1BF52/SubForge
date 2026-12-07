@@ -534,7 +534,16 @@ export function composeProfile(
     };
   });
 
-  const activeNodes = finalAllNodes.filter((n) => !n.excluded);
+  let activeNodes = finalAllNodes.filter((n) => !n.excluded);
+  if (profile.dedupe_nodes) {
+    const seenEndpoint = new Set<string>();
+    activeNodes = activeNodes.filter((n) => {
+      const ep = `${n.proxy.type}|${String(n.proxy.server).toLowerCase()}|${n.proxy.port}|${String(n.proxy['dialer-proxy'] || '')}`;
+      if (seenEndpoint.has(ep)) return false;
+      seenEndpoint.add(ep);
+      return true;
+    });
+  }
   const activeProxyNameSet = new Set(activeNodes.map((n) => n.proxy.name));
 
   // Pass 1: match nodes for each group (excluding chain nodes whose dialer-proxy points to this group!)
@@ -710,8 +719,9 @@ export function composeProfile(
     }
   };
 
+  // Top custom rules (before rulesets)
   for (const cr of data.customRules) {
-    if (!cr.enabled) continue;
+    if (!cr.enabled || cr.position === 'bottom') continue;
     if (cr.rule_type.toUpperCase() === 'MATCH') continue;
     pushRule(cr.rule_type, cr.payload, cr.target, cr.no_resolve);
   }
@@ -743,6 +753,13 @@ export function composeProfile(
       const rPayload = entry.slice(comma + 1);
       pushRule(rType, rPayload, rs.target, rs.no_resolve);
     }
+  }
+
+  // Bottom custom rules (after rulesets, right before MATCH)
+  for (const cr of data.customRules) {
+    if (!cr.enabled || cr.position !== 'bottom') continue;
+    if (cr.rule_type.toUpperCase() === 'MATCH') continue;
+    pushRule(cr.rule_type, cr.payload, cr.target, cr.no_resolve);
   }
 
   finalRules.push(`MATCH,${fallbackTarget}`);

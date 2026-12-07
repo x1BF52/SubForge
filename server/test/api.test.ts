@@ -67,13 +67,20 @@ describe('Auth & API Integration', () => {
     res = await app.request(`/sub/wrong-token/${main.slug}.yaml`);
     assert.equal(res.status, 404);
 
-    // 7. Valid token returns Mihomo YAML with imported node
+    // 7. Valid token returns Mihomo YAML with ETag, and If-None-Match returns 304
     res = await app.request(`/sub/${main.token}/${main.slug}.yaml`);
     assert.equal(res.status, 200);
+    const etag = res.headers.get('etag');
+    assert.ok(etag);
     const yamlText = await res.text();
     assert.ok(yamlText.includes('US-Direct'));
     assert.ok(yamlText.includes('proxy-groups:'));
     assert.ok(yamlText.includes('MATCH,'));
+
+    res = await app.request(`/sub/${main.token}/${main.slug}.yaml`, {
+      headers: { 'If-None-Match': etag },
+    });
+    assert.equal(res.status, 304);
 
     // 8. Base64 format endpoint returns decodable URI list
     res = await app.request(`/sub/${main.token}/${main.slug}.txt`);

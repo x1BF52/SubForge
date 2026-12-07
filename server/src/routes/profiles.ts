@@ -70,8 +70,8 @@ profileRoutes.post('/', async (c) => {
           source_order, auto_sort_mode, node_order, pinned_keys, excluded_keys,
           ruleset_ids, group_ids, aggregate_userinfo, update_interval, custom_base_yaml,
           final_target, strip_group_emoji, strip_node_emoji, force_no_resolve, force_udp,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          dedupe_nodes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -99,6 +99,7 @@ profileRoutes.post('/', async (c) => {
         body.strip_node_emoji ? 1 : 0,
         body.force_no_resolve ? 1 : 0,
         forceUdp,
+        body.dedupe_nodes ? 1 : 0,
         now,
         now,
       );
@@ -158,7 +159,7 @@ profileRoutes.put('/:id', async (c) => {
             pinned_keys = ?, excluded_keys = ?, ruleset_ids = ?, group_ids = ?,
             aggregate_userinfo = ?, update_interval = ?, custom_base_yaml = ?,
             final_target = ?, strip_group_emoji = ?, strip_node_emoji = ?,
-            force_no_resolve = ?, force_udp = ?, updated_at = ?
+            force_no_resolve = ?, force_udp = ?, dedupe_nodes = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
@@ -225,6 +226,13 @@ profileRoutes.put('/:id', async (c) => {
             ? 1
             : 0,
         forceUdp,
+        body.dedupe_nodes !== undefined
+          ? body.dedupe_nodes
+            ? 1
+            : 0
+          : existing.dedupe_nodes
+            ? 1
+            : 0,
         Date.now(),
         id,
       );

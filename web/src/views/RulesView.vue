@@ -110,6 +110,7 @@ const quickRule = ref({
   payload: '',
   target: 'DIRECT',
   no_resolve: false,
+  position: 'top' as 'top' | 'bottom',
   comment: '',
 });
 
@@ -117,6 +118,7 @@ const quickRule = ref({
 const bulkOpen = ref(false);
 const bulkText = ref('');
 const bulkMode = ref<'append' | 'replace'>('append');
+const bulkPosition = ref<'top' | 'bottom'>('top');
 const ruleFileInput = ref<HTMLInputElement | null>(null);
 
 const ruleTypes = [
@@ -427,7 +429,7 @@ async function submitBulkRules() {
   try {
     const res = await api<{ added: number; skipped: number }>('/api/custom-rules/bulk', {
       method: 'POST',
-      body: { text: bulkText.value, mode: bulkMode.value },
+      body: { text: bulkText.value, mode: bulkMode.value, position: bulkPosition.value },
     });
     notify(
       `成功导入 ${res.added} 条规则${res.skipped > 0 ? `（跳过 ${res.skipped} 条无效/注释行）` : ''}`,
@@ -472,6 +474,16 @@ async function moveCustomRule(idx: number, delta: number) {
   } catch (err) {
     customRules.value = prev;
     notify(err instanceof Error ? err.message : '排序保存失败', 'error');
+  }
+}
+
+async function toggleCustomRulePosition(item: CustomRuleItem) {
+  try {
+    const nextPos = item.position === 'bottom' ? 'top' : 'bottom';
+    await api(`/api/custom-rules/${item.id}`, { method: 'PUT', body: { position: nextPos } });
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '切换位置失败', 'error');
   }
 }
 
@@ -645,6 +657,9 @@ onMounted(load);
               </span>
               <ArrowRight v-if="i < simResult.routeChain.length - 1" class="h-3.5 w-3.5 text-slate-400" />
             </template>
+          </div>
+          <div v-if="simResult.skippedDynamicCount > 0" class="text-[11px] text-amber-700 pt-0.5">
+            注：扫描过程中跳过了 {{ simResult.skippedDynamicCount }} 条需客户端本地上下文判定的规则（如 GEOIP / GEOSITE / 端口类规则）。
           </div>
         </div>
       </div>
@@ -855,13 +870,19 @@ onMounted(load);
         <div class="sm:col-span-2">
           <button type="submit" class="btn btn-primary w-full">添加规则</button>
         </div>
-        <div class="sm:col-span-9">
+        <div class="sm:col-span-6">
           <input v-model="quickRule.comment" type="text" class="input text-xs" placeholder="备注（可选，例如：公司内网直连）" />
+        </div>
+        <div class="sm:col-span-3">
+          <select v-model="quickRule.position" class="select w-full text-xs">
+            <option value="top">位置：置顶（规则集之前）</option>
+            <option value="bottom">位置：兜底前（规则集之后）</option>
+          </select>
         </div>
         <div class="sm:col-span-3 flex items-center">
           <label class="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
             <input v-model="quickRule.no_resolve" type="checkbox" class="rounded border-slate-300" />
-            IP 规则附加 no-resolve
+            IP 附加 no-resolve
           </label>
         </div>
       </form>
@@ -875,6 +896,7 @@ onMounted(load);
             <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
               <tr>
                 <th class="px-3 py-2.5 font-medium">顺序</th>
+                <th class="px-3 py-2.5 font-medium">位置</th>
                 <th class="px-3 py-2.5 font-medium">规则</th>
                 <th class="px-3 py-2.5 font-medium">策略目标</th>
                 <th class="px-3 py-2.5 font-medium">备注</th>
@@ -890,6 +912,13 @@ onMounted(load);
                   </button>
                   <button type="button" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer" :disabled="idx === customRules.length - 1" @click="moveCustomRule(idx, 1)">
                     <ArrowDown class="h-3.5 w-3.5" />
+                  </button>
+                </td>
+                <td class="px-3 py-2.5 whitespace-nowrap">
+                  <button type="button" class="cursor-pointer" title="点击切换置顶/兜底前" @click="toggleCustomRulePosition(cr)">
+                    <Badge :tone="cr.position === 'bottom' ? 'amber' : 'blue'">
+                      {{ cr.position === 'bottom' ? '兜底前' : '置顶' }}
+                    </Badge>
                   </button>
                 </td>
                 <td class="px-3 py-2.5 font-mono text-slate-800">
@@ -1043,15 +1072,19 @@ onMounted(load);
     <Modal :open="bulkOpen" title="导入自定义规则（支持 Clash YAML / 纯文本）" max-width="max-w-2xl" @close="bulkOpen = false">
       <div class="space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-3 text-xs">
+          <div class="flex flex-wrap items-center gap-3 text-xs">
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input v-model="bulkMode" type="radio" value="append" />
-              追加到现有规则后
+              追加
             </label>
             <label class="flex items-center gap-1.5 cursor-pointer text-rose-700">
               <input v-model="bulkMode" type="radio" value="replace" />
-              覆盖替换现有置顶规则
+              覆盖同位置规则
             </label>
+            <select v-model="bulkPosition" class="select py-1 text-xs">
+              <option value="top">导入到：置顶（规则集前）</option>
+              <option value="bottom">导入到：兜底前（规则集后）</option>
+            </select>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" @click="ruleFileInput?.click()">
             <Upload class="h-3.5 w-3.5" />

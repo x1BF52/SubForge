@@ -3,6 +3,7 @@ dist/
 server/dist/
 web/dist/
 data/
+certs/
 *.db
 *.db-wal
 *.db-shm

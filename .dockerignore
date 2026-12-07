@@ -4,6 +4,7 @@ web/node_modules
 server/dist
 web/dist
 data
+certs
 .git
 .env
 *.log

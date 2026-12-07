@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
-import zlib from 'node:zlib';
 import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { getClientIp } from '../auth/auth.js';
 import { getProfileBySlug, insertAuditLog, listProfiles } from '../db/index.js';
 import { formatUserinfoHeader } from '../parsers/subscription.js';
+import { getOrBuildProfileCache } from '../services/cache.js';
 import { composeProfile } from '../services/composer.js';
 import type { ProfileRecord } from '../types.js';
 
@@ -93,7 +93,33 @@ function serveProfile(c: Context, profile: ProfileRecord | null, requestedFormat
     return c.text('Not Found', 404);
   }
 
-  const composed = composeProfile(profile);
+  const cached = getOrBuildProfileCache(profile.id, () => composeProfile(profile));
+  const composed = cached.composed;
+  const etag = format === 'base64' ? cached.etagBase64 : cached.etagMihomo;
+
+  const ifNoneMatch = (c.req.header('if-none-match') || '').trim();
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    insertAuditLog({
+      profile_id: profile.id,
+      profile_name: profile.name,
+      format,
+      status: 304,
+      ip,
+      ua,
+      node_count: composed.activeNodes.length,
+      rule_count: format === 'base64' ? 0 : composed.ruleCount,
+      duration_ms: Date.now() - start,
+      message: 'Not Modified (ETag cache hit)',
+    });
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        'Cache-Control': 'no-cache',
+      },
+    });
+  }
+
   const bodyStr = format === 'base64' ? composed.base64 : composed.yaml;
   const contentType =
     format === 'base64' ? 'text/plain; charset=utf-8' : 'text/yaml; charset=utf-8';
@@ -104,7 +130,8 @@ function serveProfile(c: Context, profile: ProfileRecord | null, requestedFormat
     'Content-Type': contentType,
     'Content-Disposition': `attachment; filename="${profile.slug}.${ext}"; filename*=UTF-8''${safeFilename}`,
     'Profile-Update-Interval': String(profile.update_interval || 24),
-    'Cache-Control': 'no-store',
+    ETag: etag,
+    'Cache-Control': 'no-cache',
   };
 
   if (composed.userinfo) {
@@ -115,9 +142,10 @@ function serveProfile(c: Context, profile: ProfileRecord | null, requestedFormat
   }
 
   const acceptEncoding = c.req.header('accept-encoding') || '';
+  const preCompressed = format === 'base64' ? cached.gzipBase64 : cached.gzipMihomo;
   let payload: string | Uint8Array = bodyStr;
-  if (acceptEncoding.includes('gzip') && bodyStr.length > 1024) {
-    payload = new Uint8Array(zlib.gzipSync(Buffer.from(bodyStr, 'utf8'), { level: 6 }));
+  if (acceptEncoding.includes('gzip') && preCompressed) {
+    payload = preCompressed;
     headers['Content-Encoding'] = 'gzip';
     headers['Vary'] = 'Accept-Encoding';
   }

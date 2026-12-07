@@ -298,11 +298,15 @@ function runSchemaMigrations(db: DatabaseSync): void {
   ensureColumn('subscriptions', 'auto_group_type', "auto_group_type TEXT NOT NULL DEFAULT 'select'");
   ensureColumn('subscriptions', 'auto_group_name', "auto_group_name TEXT DEFAULT ''");
 
-  // Profiles: output tweak controls (emoji toggle, global no-resolve / udp)
+  // Profiles: output tweak controls (emoji toggle, global no-resolve / udp / dedupe)
   ensureColumn('profiles', 'strip_group_emoji', 'strip_group_emoji INTEGER NOT NULL DEFAULT 0');
   ensureColumn('profiles', 'strip_node_emoji', 'strip_node_emoji INTEGER NOT NULL DEFAULT 0');
   ensureColumn('profiles', 'force_no_resolve', 'force_no_resolve INTEGER NOT NULL DEFAULT 0');
   ensureColumn('profiles', 'force_udp', "force_udp TEXT NOT NULL DEFAULT 'inherit'");
+  ensureColumn('profiles', 'dedupe_nodes', 'dedupe_nodes INTEGER NOT NULL DEFAULT 0');
+
+  // Custom rules: top (before rulesets) vs bottom (after rulesets, before MATCH)
+  ensureColumn('custom_rules', 'position', "position TEXT NOT NULL DEFAULT 'top'");
 }
 
 function seedInitialData(db: DatabaseSync): void {
@@ -523,6 +527,7 @@ export function listCustomRules(): CustomRuleRecord[] {
     payload: String(row.payload),
     target: String(row.target),
     no_resolve: Boolean(row.no_resolve),
+    position: row.position === 'bottom' ? 'bottom' : 'top',
     comment: String(row.comment || ''),
     enabled: Boolean(row.enabled),
     sort_order: Number(row.sort_order || 0),
@@ -618,6 +623,7 @@ function mapProfile(row: Record<string, unknown>): ProfileRecord {
     strip_node_emoji: Boolean(row.strip_node_emoji),
     force_no_resolve: Boolean(row.force_no_resolve),
     force_udp: (row.force_udp as ProfileRecord['force_udp']) || 'inherit',
+    dedupe_nodes: Boolean(row.dedupe_nodes),
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
   };

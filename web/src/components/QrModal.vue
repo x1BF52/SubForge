@@ -1,16 +1,22 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import QRCode from 'qrcode';
-import { Check, Copy } from 'lucide-vue-next';
+import { Check, Copy, ExternalLink } from 'lucide-vue-next';
 import { copyToClipboard } from '../api';
 import Modal from './Modal.vue';
 
 const props = defineProps<{
   open: boolean;
   title: string;
+  profileName?: string;
   mihomoUrl: string;
   base64Url: string;
 }>();
+
+const clashDeepLink = computed(
+  () =>
+    `clash://install-config?url=${encodeURIComponent(props.mihomoUrl)}&name=${encodeURIComponent(props.profileName || 'SubForge')}`,
+);
 
 const emit = defineEmits<{ close: [] }>();
 const activeTab = ref<'mihomo' | 'base64'>('mihomo');
@@ -90,6 +96,13 @@ async function handleCopy() {
             {{ copied ? '已复制' : '复制' }}
           </button>
         </div>
+      </div>
+
+      <div v-if="activeTab === 'mihomo'" class="pt-1">
+        <a :href="clashDeepLink" class="btn btn-secondary w-full text-xs">
+          <ExternalLink class="h-3.5 w-3.5" />
+          一键拉起 Clash / Mihomo 客户端导入
+        </a>
       </div>
 
       <p class="text-xs text-slate-500">

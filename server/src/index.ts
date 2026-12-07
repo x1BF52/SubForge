@@ -17,6 +17,7 @@ import { rulesetRoutes } from './routes/rulesets.js';
 import { subRoutes } from './routes/sub.js';
 import { subscriptionRoutes } from './routes/subscriptions.js';
 import { systemRoutes } from './routes/system.js';
+import { bumpConfigVersion } from './services/cache.js';
 import { startBackgroundScheduler, stopBackgroundScheduler } from './services/sync.js';
 
 const MIME_TYPES: Record<string, string> = {
@@ -74,10 +75,19 @@ export function createApp(): Hono {
   // Auth endpoints
   app.route('/api/auth', authRoutes);
 
-  // Protected admin API routes
+  // Protected admin API routes + auto-invalidate subscription cache on mutating requests
   app.use('/api/*', async (c, next) => {
     if (c.req.path.startsWith('/api/auth/')) return next();
-    return requireAuth(c, next);
+    const res = await requireAuth(c, next);
+    const method = c.req.method.toUpperCase();
+    if (
+      (method === 'POST' || method === 'PUT' || method === 'DELETE') &&
+      !c.req.path.endsWith('/simulate-rule') &&
+      c.res.status < 400
+    ) {
+      bumpConfigVersion();
+    }
+    return res;
   });
 
   app.route('/api/subscriptions', subscriptionRoutes);

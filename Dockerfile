@@ -1,12 +1,16 @@
+ARG NODE_IMAGE=node:24-alpine
+
 # Stage 1: Build backend & frontend
-FROM node:24-alpine AS builder
+FROM ${NODE_IMAGE} AS builder
+ARG NPM_REGISTRY=
 WORKDIR /build
 
 COPY package.json ./
 COPY server/package.json server/package-lock.json* ./server/
 COPY web/package.json web/package-lock.json* ./web/
 
-RUN npm --prefix server ci --no-audit --no-fund --ignore-scripts && \
+RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi && \
+    npm --prefix server ci --no-audit --no-fund --ignore-scripts && \
     npm --prefix web ci --no-audit --no-fund --ignore-scripts
 
 COPY server ./server
@@ -17,7 +21,7 @@ RUN npm --prefix server run build && \
     npm --prefix server prune --omit=dev
 
 # Stage 2: Minimal non-root runtime image
-FROM node:24-alpine AS runtime
+FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production

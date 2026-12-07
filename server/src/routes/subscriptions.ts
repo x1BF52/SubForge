@@ -212,6 +212,8 @@ subscriptionRoutes.post('/:id/sync', async (c) => {
   return c.json({
     ok: res.ok,
     nodeCount: res.nodeCount,
+    addedCount: res.addedCount || 0,
+    removedCount: res.removedCount || 0,
     detectedFormat: res.detectedFormat,
     error: res.error,
     item: { ...res.subscription, cached_nodes: undefined },

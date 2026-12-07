@@ -9,6 +9,7 @@ import {
 import { parseRulesetContent } from '../parsers/ruleset.js';
 import { parseSubscriptionContent, parseUserinfoHeader } from '../parsers/subscription.js';
 import type { RulesetRecord, SubscriptionRecord } from '../types.js';
+import { bumpConfigVersion } from './cache.js';
 import { fetchText } from './fetcher.js';
 
 function sanitizeErrorMessage(err: unknown): string {
@@ -24,6 +25,8 @@ export interface SyncSubscriptionResult {
   ok: boolean;
   subscription: SubscriptionRecord;
   nodeCount: number;
+  addedCount?: number;
+  removedCount?: number;
   detectedFormat?: string;
   error?: string;
 }
@@ -53,6 +56,13 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
       throw new Error('未解析出任何有效节点（已保留上次缓存）');
     }
 
+    const prevNames = new Set(sub.cached_nodes.map((n) => n.name));
+    const nextNames = new Set(nodes.map((n) => n.name));
+    let addedCount = 0;
+    let removedCount = 0;
+    for (const name of nextNames) if (!prevNames.has(name)) addedCount++;
+    for (const name of prevNames) if (!nextNames.has(name)) removedCount++;
+
     const parsedUserinfo = parseUserinfoHeader(res.headers['subscription-userinfo']);
     const mergedUserinfo =
       Object.keys(parsedUserinfo).length > 0 ? parsedUserinfo : sub.userinfo;
@@ -72,10 +82,14 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
         id,
       );
 
+    bumpConfigVersion();
+
     return {
       ok: true,
       subscription: getSubscription(id)!,
       nodeCount: nodes.length,
+      addedCount,
+      removedCount,
       detectedFormat,
     };
   } catch (err) {
@@ -156,6 +170,8 @@ async function doSyncRuleset(id: string): Promise<SyncRulesetResult> {
         WHERE id = ?
       `)
       .run(JSON.stringify(rules), rules.length, now, now, id);
+
+    bumpConfigVersion();
 
     return {
       ok: true,

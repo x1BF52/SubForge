@@ -221,10 +221,11 @@ rulesetRoutes.post('/custom-rules', async (c) => {
     .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM custom_rules')
     .get() as { m: number };
   const id = genId('cr');
+  const position = body.position === 'bottom' ? 'bottom' : 'top';
   getDb()
     .prepare(`
-      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, comment, enabled, sort_order, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       id,
@@ -232,6 +233,7 @@ rulesetRoutes.post('/custom-rules', async (c) => {
       payload,
       target,
       body.no_resolve ? 1 : 0,
+      position,
       String(body.comment || '').trim(),
       body.enabled === false ? 0 : 1,
       maxOrderRow.m + 1,
@@ -311,8 +313,10 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     text?: string;
     mode?: 'append' | 'replace';
+    position?: 'top' | 'bottom';
   };
   const mode = body.mode === 'replace' ? 'replace' : 'append';
+  const position = body.position === 'bottom' ? 'bottom' : 'top';
   const { parsed, skipped } = parseCustomRulesInput(String(body.text || ''));
 
   const db = getDb();
@@ -320,7 +324,7 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
   db.exec('BEGIN TRANSACTION');
   try {
     if (mode === 'replace') {
-      db.exec('DELETE FROM custom_rules');
+      db.prepare('DELETE FROM custom_rules WHERE position = ?').run(position);
     }
     const maxOrderRow = db
       .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM custom_rules')
@@ -328,8 +332,8 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
     let order = maxOrderRow.m + 1;
 
     const insert = db.prepare(`
-      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, comment, enabled, sort_order, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
     `);
 
     for (const r of parsed) {
@@ -339,6 +343,7 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
         r.payload,
         r.target,
         r.no_resolve ? 1 : 0,
+        position,
         r.comment,
         order++,
         now,
@@ -404,10 +409,19 @@ rulesetRoutes.put('/custom-rules/:id', async (c) => {
   const errMsg = validateCustomRuleInput(ruleType, payload, target);
   if (errMsg) return c.json({ error: errMsg }, 400);
 
+  const position =
+    body.position !== undefined
+      ? body.position === 'bottom'
+        ? 'bottom'
+        : 'top'
+      : existing.position === 'bottom'
+        ? 'bottom'
+        : 'top';
+
   getDb()
     .prepare(`
       UPDATE custom_rules
-      SET rule_type = ?, payload = ?, target = ?, no_resolve = ?, comment = ?, enabled = ?
+      SET rule_type = ?, payload = ?, target = ?, no_resolve = ?, position = ?, comment = ?, enabled = ?
       WHERE id = ?
     `)
     .run(
@@ -415,6 +429,7 @@ rulesetRoutes.put('/custom-rules/:id', async (c) => {
       payload,
       target,
       body.no_resolve !== undefined ? (body.no_resolve ? 1 : 0) : Number(existing.no_resolve),
+      position,
       body.comment !== undefined ? String(body.comment).trim() : String(existing.comment || ''),
       body.enabled !== undefined ? (body.enabled ? 1 : 0) : Number(existing.enabled),
       id,

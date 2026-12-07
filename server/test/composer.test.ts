@@ -32,6 +32,7 @@ function makeProfile(overrides: Partial<ProfileRecord> = {}): ProfileRecord {
     strip_node_emoji: false,
     force_no_resolve: false,
     force_udp: 'inherit',
+    dedupe_nodes: false,
     created_at: now,
     updated_at: now,
     ...overrides,
@@ -130,6 +131,7 @@ function makeContext(): ComposeContextData {
         payload: 'openai.com',
         target: 'DIRECT',
         no_resolve: false,
+        position: 'top',
         comment: '置顶覆盖',
         enabled: true,
         sort_order: 0,
@@ -532,5 +534,40 @@ describe('Mihomo Composer Engine', () => {
     assert.equal(simIp.matchedStageName, 'OpenAI');
     assert.equal(simIp.target, 'AI 服务');
     assert.ok(simIp.routeChain.length >= 2);
+  });
+
+  it('places bottom custom rules after rulesets and supports endpoint deduplication', () => {
+    const ctx = makeContext();
+    // Add duplicate server:port node and bottom custom rule
+    ctx.subscriptions[0].cached_nodes.push({
+      name: 'HK 2 重复节点',
+      type: 'trojan',
+      server: 'hk2.a',
+      port: 443,
+      password: 'p',
+    });
+    ctx.customRules.push({
+      id: 'cr_bottom',
+      rule_type: 'DOMAIN-SUFFIX',
+      payload: 'example.org',
+      target: 'DIRECT',
+      no_resolve: false,
+      position: 'bottom',
+      comment: '兜底前直连',
+      enabled: true,
+      sort_order: 1,
+      created_at: Date.now(),
+    });
+
+    const profile = makeProfile({ dedupe_nodes: true });
+    const composed = composeProfile(profile, ctx);
+    // Duplicate hk2.a:443 trojan node was dropped
+    assert.equal(composed.activeNodes.filter((n) => n.proxy.server === 'hk2.a').length, 1);
+
+    // Bottom custom rule appears after ruleset IP-CIDR and before MATCH
+    const ipIdx = composed.finalRules.findIndex((r) => r.startsWith('IP-CIDR,1.1.1.0/24'));
+    const bottomIdx = composed.finalRules.findIndex((r) => r.startsWith('DOMAIN-SUFFIX,example.org'));
+    const matchIdx = composed.finalRules.findIndex((r) => r.startsWith('MATCH,'));
+    assert.ok(ipIdx >= 0 && bottomIdx > ipIdx && matchIdx > bottomIdx);
   });
 });

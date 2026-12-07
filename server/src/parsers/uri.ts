@@ -111,6 +111,13 @@ function parseVless(uri: string): ProxyNode | null {
     if (p.get('host')) opts.headers = { Host: p.get('host') };
     node['ws-opts'] = { ...opts, 'v2ray-http-upgrade': true };
     node.network = 'ws';
+  } else if (network === 'xhttp' || network === 'splithttp') {
+    const xhttpOpts: Record<string, unknown> = {};
+    if (p.get('path')) xhttpOpts.path = p.get('path');
+    if (p.get('host')) xhttpOpts.host = p.get('host');
+    if (p.get('mode')) xhttpOpts.mode = p.get('mode');
+    node.network = 'xhttp';
+    node['xhttp-opts'] = xhttpOpts;
   }
 
   return node;
