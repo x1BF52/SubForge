@@ -17,6 +17,7 @@ import { rulesetRoutes } from './routes/rulesets.js';
 import { subRoutes } from './routes/sub.js';
 import { subscriptionRoutes } from './routes/subscriptions.js';
 import { systemRoutes } from './routes/system.js';
+import { tokenRoutes } from './routes/tokens.js';
 import { bumpConfigVersion } from './services/cache.js';
 import { startBackgroundScheduler, stopBackgroundScheduler } from './services/sync.js';
 
@@ -96,6 +97,7 @@ export function createApp(): Hono {
   app.route('/api', rulesetRoutes);
   app.route('/api', groupRoutes);
   app.route('/api/profiles', profileRoutes);
+  app.route('/api/tokens', tokenRoutes);
   app.route('/api/system', systemRoutes);
 
   // Static SPA serving (web/dist)

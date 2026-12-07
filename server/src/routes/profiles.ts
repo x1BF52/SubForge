@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
 import yaml from 'js-yaml';
 import {
+  deleteProfileTokensByProfile,
   genId,
   genToken,
   getDb,
   getProfile,
+  isTokenInUse,
   listProfiles,
 } from '../db/index.js';
 import { composeProfile } from '../services/composer.js';
@@ -58,20 +60,38 @@ profileRoutes.post('/', async (c) => {
     }
   }
 
+  const nodeIncludeRegex = String(body.node_include_regex || '').trim();
+  const nodeExcludeRegex = String(body.node_exclude_regex || '').trim();
+  for (const [label, pat] of [
+    ['节点包含正则', nodeIncludeRegex],
+    ['节点排除正则', nodeExcludeRegex],
+  ] as const) {
+    if (pat) {
+      if (pat.length > 256) return c.json({ error: `${label}过长（上限 256 字符）` }, 400);
+      try {
+        new RegExp(pat, 'i');
+      } catch {
+        return c.json({ error: `${label}语法无效` }, 400);
+      }
+    }
+  }
+
   const now = Date.now();
   const id = genId('prof');
-  const token = genToken();
+  let token = genToken();
+  while (isTokenInUse(token)) token = genToken();
 
   try {
     getDb()
       .prepare(`
         INSERT INTO profiles (
           id, name, slug, token, enabled, source_ids, include_custom_nodes, include_chains,
+          include_custom_rules, node_include_regex, node_exclude_regex,
           source_order, auto_sort_mode, node_order, pinned_keys, excluded_keys,
           ruleset_ids, group_ids, aggregate_userinfo, update_interval, custom_base_yaml,
           final_target, strip_group_emoji, strip_node_emoji, force_no_resolve, force_udp,
           dedupe_nodes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -82,6 +102,9 @@ profileRoutes.post('/', async (c) => {
         JSON.stringify(Array.isArray(body.source_ids) ? body.source_ids : []),
         body.include_custom_nodes === false ? 0 : 1,
         body.include_chains === false ? 0 : 1,
+        body.include_custom_rules === false ? 0 : 1,
+        nodeIncludeRegex,
+        nodeExcludeRegex,
         JSON.stringify(
           Array.isArray(body.source_order) ? body.source_order : ['chains', 'custom'],
         ),
@@ -150,12 +173,35 @@ profileRoutes.put('/:id', async (c) => {
     return c.json({ error: '无效的全局 UDP 模式' }, 400);
   }
 
+  const nodeIncludeRegex =
+    body.node_include_regex !== undefined
+      ? String(body.node_include_regex).trim()
+      : existing.node_include_regex;
+  const nodeExcludeRegex =
+    body.node_exclude_regex !== undefined
+      ? String(body.node_exclude_regex).trim()
+      : existing.node_exclude_regex;
+  for (const [label, pat] of [
+    ['节点包含正则', nodeIncludeRegex],
+    ['节点排除正则', nodeExcludeRegex],
+  ] as const) {
+    if (pat) {
+      if (pat.length > 256) return c.json({ error: `${label}过长（上限 256 字符）` }, 400);
+      try {
+        new RegExp(pat, 'i');
+      } catch {
+        return c.json({ error: `${label}语法无效` }, 400);
+      }
+    }
+  }
+
   try {
     getDb()
       .prepare(`
         UPDATE profiles
         SET name = ?, slug = ?, enabled = ?, source_ids = ?, include_custom_nodes = ?,
-            include_chains = ?, source_order = ?, auto_sort_mode = ?, node_order = ?,
+            include_chains = ?, include_custom_rules = ?, node_include_regex = ?, node_exclude_regex = ?,
+            source_order = ?, auto_sort_mode = ?, node_order = ?,
             pinned_keys = ?, excluded_keys = ?, ruleset_ids = ?, group_ids = ?,
             aggregate_userinfo = ?, update_interval = ?, custom_base_yaml = ?,
             final_target = ?, strip_group_emoji = ?, strip_node_emoji = ?,
@@ -181,6 +227,15 @@ profileRoutes.put('/:id', async (c) => {
           : existing.include_chains
             ? 1
             : 0,
+        body.include_custom_rules !== undefined
+          ? body.include_custom_rules
+            ? 1
+            : 0
+          : existing.include_custom_rules
+            ? 1
+            : 0,
+        nodeIncludeRegex,
+        nodeExcludeRegex,
         JSON.stringify(
           Array.isArray(body.source_order) ? body.source_order : existing.source_order,
         ),
@@ -251,13 +306,15 @@ profileRoutes.delete('/:id', (c) => {
   const id = c.req.param('id');
   const res = getDb().prepare('DELETE FROM profiles WHERE id = ?').run(id);
   if (res.changes === 0) return c.json({ error: '方案不存在' }, 404);
+  deleteProfileTokensByProfile(id);
   return c.json({ ok: true });
 });
 
 profileRoutes.post('/:id/reset-token', (c) => {
   const id = c.req.param('id');
   if (!getProfile(id)) return c.json({ error: '方案不存在' }, 404);
-  const newToken = genToken();
+  let newToken = genToken();
+  while (isTokenInUse(newToken)) newToken = genToken();
   getDb()
     .prepare('UPDATE profiles SET token = ?, updated_at = ? WHERE id = ?')
     .run(newToken, Date.now(), id);

@@ -200,5 +200,119 @@ custom_proxy_group=全球直连\`select\`[]DIRECT
       interPipeline.stages.map((s) => s.kind),
       ['custom_rules', 'ruleset', 'custom_rules', 'match'],
     );
+
+    // 14. Independent Token Management + Lite Profile + Hot-Swap + Expiry/Disable
+    res = await app.request('/api/profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        name: '阉割分享版',
+        slug: 'lite',
+        include_custom_nodes: false,
+        include_chains: false,
+        include_custom_rules: false,
+        node_exclude_regex: 'US|美国',
+        final_target: '漏网之鱼',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const liteProf = ((await res.json()) as { item: { id: string; slug: string } }).item;
+
+    // Issue a custom token bound to lite profile and an auto-generated token bound to main profile
+    res = await app.request('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        name: '朋友A',
+        profile_id: liteProf.id,
+        token: 'tok-lite-114',
+        note: '仅分享基础节点',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const tokLite = ((await res.json()) as { item: { id: string; token: string } }).item;
+    assert.equal(tokLite.token, 'tok-lite-114');
+
+    // Duplicate token is rejected with 409
+    res = await app.request('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        name: '冲突测试',
+        profile_id: main.id,
+        token: 'tok-lite-114',
+      }),
+    });
+    assert.equal(res.status, 409);
+
+    // Pull via unified short endpoint /sub?token=tok-lite-114 -> gets lite profile (no custom node, no custom rules)
+    res = await app.request('/sub?token=tok-lite-114');
+    assert.equal(res.status, 200);
+    const liteYaml = await res.text();
+    assert.ok(!liteYaml.includes('US-Direct'));
+    assert.ok(!liteYaml.includes('DOMAIN-SUFFIX,home.local'));
+
+    // Pull full profile via /sub?token=<main.token> -> includes custom node and custom rules
+    res = await app.request(`/sub?token=${main.token}`);
+    assert.equal(res.status, 200);
+    const fullYaml = await res.text();
+    assert.ok(fullYaml.includes('US-Direct'));
+    assert.ok(fullYaml.includes('DOMAIN-SUFFIX,home.local'));
+
+    // Verify hit counter was recorded on managed token
+    res = await app.request('/api/tokens', { headers: { Cookie: cookiePair } });
+    assert.equal(res.status, 200);
+    const tokList = (await res.json()) as {
+      items: { id: string; hit_count: number; last_used_at: number | null }[];
+    };
+    const foundTok = tokList.items.find((t) => t.id === tokLite.id)!;
+    assert.equal(foundTok.hit_count, 1);
+    assert.ok(foundTok.last_used_at && foundTok.last_used_at > 0);
+
+    // Hot-swap token to bind to full profile (same URL now serves full version!)
+    res = await app.request(`/api/tokens/${tokLite.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ profile_id: main.id }),
+    });
+    assert.equal(res.status, 200);
+    res = await app.request('/sub?token=tok-lite-114');
+    assert.equal(res.status, 200);
+    assert.ok((await res.text()).includes('US-Direct'));
+
+    // Disabling managed token blocks access with 404
+    res = await app.request(`/api/tokens/${tokLite.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(res.status, 200);
+    res = await app.request('/sub?token=tok-lite-114');
+    assert.equal(res.status, 404);
+
+    // Re-enabling with past expires_at also blocks access with 404
+    res = await app.request(`/api/tokens/${tokLite.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ enabled: true, expires_at: Date.now() - 10_000 }),
+    });
+    assert.equal(res.status, 200);
+    res = await app.request('/sub?token=tok-lite-114');
+    assert.equal(res.status, 404);
+
+    // Rotate and delete managed token
+    res = await app.request(`/api/tokens/${tokLite.id}/rotate`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+    const rotated = ((await res.json()) as { item: { token: string } }).item;
+    assert.notEqual(rotated.token, 'tok-lite-114');
+
+    res = await app.request(`/api/tokens/${tokLite.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
   });
 });

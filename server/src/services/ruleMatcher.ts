@@ -182,9 +182,10 @@ function buildStages(
   const activeRulesets = data.rulesets.filter(
     (rs) => rs.enabled && (selectedRsIds.size === 0 || selectedRsIds.has(rs.id)),
   );
-  const activeCustomRules = data.customRules.filter(
-    (cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH',
-  );
+  const activeCustomRules =
+    profile.include_custom_rules === false
+      ? []
+      : data.customRules.filter((cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH');
 
   type FlowEntry =
     | { kind: 'cr'; order: number; subOrder: number; cr: (typeof activeCustomRules)[number] }

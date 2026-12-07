@@ -2,11 +2,18 @@ import crypto from 'node:crypto';
 import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { getClientIp } from '../auth/auth.js';
-import { getProfileBySlug, insertAuditLog, listProfiles } from '../db/index.js';
+import {
+  getProfile,
+  getProfileBySlug,
+  insertAuditLog,
+  listProfiles,
+  listProfileTokens,
+  recordProfileTokenHit,
+} from '../db/index.js';
 import { formatUserinfoHeader } from '../parsers/subscription.js';
 import { getOrBuildProfileCache } from '../services/cache.js';
 import { composeProfile } from '../services/composer.js';
-import type { ProfileRecord } from '../types.js';
+import type { ProfileRecord, ProfileTokenRecord } from '../types.js';
 
 export const subRoutes = new Hono();
 
@@ -49,28 +56,72 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function findProfileByTokenConstantTime(token: string): ProfileRecord | null {
-  if (!token) return null;
-  let matched: ProfileRecord | null = null;
-  for (const p of listProfiles()) {
-    if (timingSafeStringEqual(p.token, token)) {
-      matched = p;
-    }
-  }
-  return matched;
+interface ResolvedTokenTarget {
+  profile: ProfileRecord | null;
+  managedToken: ProfileTokenRecord | null;
+  rejectReason?: string;
 }
 
-function serveProfile(c: Context, profile: ProfileRecord | null, requestedFormat: string): Response {
+function resolveTokenConstantTime(token: string, requiredProfileId?: string): ResolvedTokenTarget {
+  if (!token) return { profile: null, managedToken: null };
+
+  // Scan both primary profile tokens and managed tokens in constant time
+  let matchedProfile: ProfileRecord | null = null;
+  for (const p of listProfiles()) {
+    if (timingSafeStringEqual(p.token, token)) {
+      if (!requiredProfileId || p.id === requiredProfileId) {
+        matchedProfile = p;
+      }
+    }
+  }
+
+  let matchedToken: ProfileTokenRecord | null = null;
+  for (const t of listProfileTokens()) {
+    if (timingSafeStringEqual(t.token, token)) {
+      if (!requiredProfileId || t.profile_id === requiredProfileId) {
+        matchedToken = t;
+      }
+    }
+  }
+
+  if (matchedToken) {
+    const boundProfile = getProfile(matchedToken.profile_id);
+    if (!matchedToken.enabled) {
+      return {
+        profile: boundProfile,
+        managedToken: matchedToken,
+        rejectReason: `Token disabled (${matchedToken.name})`,
+      };
+    }
+    if (matchedToken.expires_at && Date.now() >= matchedToken.expires_at) {
+      return {
+        profile: boundProfile,
+        managedToken: matchedToken,
+        rejectReason: `Token expired (${matchedToken.name})`,
+      };
+    }
+    return { profile: boundProfile, managedToken: matchedToken };
+  }
+
+  return { profile: matchedProfile, managedToken: null };
+}
+
+function serveProfile(
+  c: Context,
+  resolved: ResolvedTokenTarget,
+  requestedFormat: string,
+): Response {
   const start = Date.now();
   const ip = getClientIp(c);
   const ua = (c.req.header('user-agent') || '').slice(0, 240);
   const format = requestedFormat === 'base64' ? 'base64' : 'mihomo';
+  const { profile, managedToken, rejectReason } = resolved;
 
   if (!checkSubRateLimit(ip)) {
     return c.text('Too Many Requests', 429);
   }
 
-  if (!profile || !profile.enabled) {
+  if (rejectReason || !profile || !profile.enabled) {
     // Log at most one invalid/404 attempt per IP per 60s to avoid DB write amplification
     const now = Date.now();
     const lastLogged = invalidAuditLastLogged.get(ip) || 0;
@@ -87,10 +138,15 @@ function serveProfile(c: Context, profile: ProfileRecord | null, requestedFormat
         node_count: 0,
         rule_count: 0,
         duration_ms: Date.now() - start,
-        message: profile ? 'Profile disabled' : 'Invalid token or slug',
+        message: rejectReason || (profile ? 'Profile disabled' : 'Invalid token or slug'),
       });
     }
     return c.text('Not Found', 404);
+  }
+
+  const tokenTag = managedToken ? `[Token: ${managedToken.name}] ` : '';
+  if (managedToken) {
+    recordProfileTokenHit(managedToken.id, ip, ua);
   }
 
   const cached = getOrBuildProfileCache(profile.id, () => composeProfile(profile));
@@ -109,7 +165,7 @@ function serveProfile(c: Context, profile: ProfileRecord | null, requestedFormat
       node_count: composed.activeNodes.length,
       rule_count: format === 'base64' ? 0 : composed.ruleCount,
       duration_ms: Date.now() - start,
-      message: 'Not Modified (ETag cache hit)',
+      message: `${tokenTag}Not Modified (ETag cache hit)`,
     });
     return new Response(null, {
       status: 304,
@@ -160,11 +216,19 @@ function serveProfile(c: Context, profile: ProfileRecord | null, requestedFormat
     node_count: composed.activeNodes.length,
     rule_count: format === 'base64' ? 0 : composed.ruleCount,
     duration_ms: Date.now() - start,
-    message: composed.issues.length > 0 ? `${composed.issues.length} warnings` : 'OK',
+    message: `${tokenTag}${composed.issues.length > 0 ? `${composed.issues.length} warnings` : 'OK'}`,
   });
 
   return new Response(payload, { status: 200, headers });
 }
+
+// Unified short format: /sub?token=xxx&format=mihomo|base64
+subRoutes.get('/', (c) => {
+  const token = c.req.query('token') || '';
+  const queryFormat = (c.req.query('format') || '').toLowerCase();
+  const format = queryFormat === 'base64' ? 'base64' : 'mihomo';
+  return serveProfile(c, resolveTokenConstantTime(token), format);
+});
 
 // Primary format: /sub/:token/:filename (e.g. /sub/xxx/main.yaml or /sub/xxx/main.txt)
 subRoutes.get('/:token/:filename', (c) => {
@@ -174,8 +238,7 @@ subRoutes.get('/:token/:filename', (c) => {
   const format =
     queryFormat || (filename.toLowerCase().endsWith('.txt') ? 'base64' : 'mihomo');
 
-  const profile = findProfileByTokenConstantTime(token);
-  return serveProfile(c, profile, format);
+  return serveProfile(c, resolveTokenConstantTime(token), format);
 });
 
 // Alternate format: /sub/:slug?token=xxx&format=mihomo|base64
@@ -187,11 +250,11 @@ subRoutes.get('/:slug', (c) => {
   const format = queryFormat || (rawSlug.toLowerCase().endsWith('.txt') ? 'base64' : 'mihomo');
 
   if (!token) {
-    return serveProfile(c, null, format);
+    return serveProfile(c, { profile: null, managedToken: null }, format);
   }
   const profile = getProfileBySlug(slug);
-  if (!profile || !timingSafeStringEqual(profile.token, token)) {
-    return serveProfile(c, null, format);
+  if (!profile) {
+    return serveProfile(c, { profile: null, managedToken: null }, format);
   }
-  return serveProfile(c, profile, format);
+  return serveProfile(c, resolveTokenConstantTime(token, profile.id), format);
 });

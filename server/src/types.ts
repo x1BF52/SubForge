@@ -137,6 +137,9 @@ export interface ProfileRecord {
   source_ids: string[]; // empty = all enabled subscriptions
   include_custom_nodes: boolean;
   include_chains: boolean;
+  include_custom_rules: boolean;
+  node_include_regex: string;
+  node_exclude_regex: string;
   source_order: string[]; // ['chains', 'custom', subId1, subId2...]
   auto_sort_mode: AutoSortMode;
   node_order: string[]; // array of stableKey
@@ -153,6 +156,22 @@ export interface ProfileRecord {
   force_no_resolve: boolean;
   force_udp: 'inherit' | 'true' | 'false';
   dedupe_nodes: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProfileTokenRecord {
+  id: string;
+  profile_id: string;
+  name: string;
+  token: string;
+  enabled: boolean;
+  expires_at: number | null;
+  note: string;
+  hit_count: number;
+  last_used_at: number | null;
+  last_ip: string;
+  last_ua: string;
   created_at: number;
   updated_at: number;
 }

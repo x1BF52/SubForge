@@ -535,6 +535,29 @@ export function composeProfile(
   });
 
   let activeNodes = finalAllNodes.filter((n) => !n.excluded);
+
+  // Profile-level node include / exclude regex (for lite/share profiles)
+  const profileIncRaw = (profile.node_include_regex || '').trim();
+  const profileExcRaw = (profile.node_exclude_regex || '').trim();
+  if (profileIncRaw) {
+    const incRe = safeRegex(profileIncRaw);
+    if (incRe) {
+      activeNodes = activeNodes.filter((n) => incRe.test(n.proxy.name) || incRe.test(n.originalName));
+    } else {
+      issues.push({ level: 'warning', message: '方案的节点包含正则无效或过长，已忽略' });
+    }
+  }
+  if (profileExcRaw) {
+    const excRe = safeRegex(profileExcRaw);
+    if (excRe) {
+      activeNodes = activeNodes.filter(
+        (n) => !excRe.test(n.proxy.name) && !excRe.test(n.originalName),
+      );
+    } else {
+      issues.push({ level: 'warning', message: '方案的节点排除正则无效或过长，已忽略' });
+    }
+  }
+
   if (profile.dedupe_nodes) {
     const seenEndpoint = new Set<string>();
     activeNodes = activeNodes.filter((n) => {
@@ -724,9 +747,10 @@ export function composeProfile(
   const activeRulesets = data.rulesets.filter(
     (rs) => rs.enabled && (selectedRulesetIds.size === 0 || selectedRulesetIds.has(rs.id)),
   );
-  const activeCustomRules = data.customRules.filter(
-    (cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH',
-  );
+  const activeCustomRules =
+    profile.include_custom_rules === false
+      ? []
+      : data.customRules.filter((cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH');
 
   type FlowEntry =
     | { kind: 'cr'; order: number; subOrder: number; cr: CustomRuleRecord }

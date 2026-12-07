@@ -17,6 +17,9 @@ function makeProfile(overrides: Partial<ProfileRecord> = {}): ProfileRecord {
     source_ids: [],
     include_custom_nodes: true,
     include_chains: true,
+    include_custom_rules: true,
+    node_include_regex: '',
+    node_exclude_regex: '',
     source_order: ['chains', 'custom', 'sub_a'],
     auto_sort_mode: 'region_natural',
     node_order: [],
@@ -572,5 +575,28 @@ describe('Mihomo Composer Engine', () => {
     const bottomIdx = composed.finalRules.findIndex((r) => r.startsWith('DOMAIN-SUFFIX,example.org'));
     const matchIdx = composed.finalRules.findIndex((r) => r.startsWith('MATCH,'));
     assert.ok(ipIdx >= 0 && bottomIdx > ipIdx && matchIdx > bottomIdx);
+  });
+
+  it('supports profile-level node include/exclude regex and hiding custom rules for lite profiles', () => {
+    const ctx = makeContext();
+    const lite = makeProfile({
+      include_custom_nodes: false,
+      include_chains: false,
+      include_custom_rules: false,
+      node_include_regex: 'HK|US',
+      node_exclude_regex: '10$',
+    });
+
+    const composed = composeProfile(lite, ctx);
+    assert.deepEqual(
+      composed.activeNodes.map((n) => n.proxy.name),
+      ['[A] HK 2'],
+    );
+    // Top custom rule (openai.com -> DIRECT) is hidden, so openai.com comes from OpenAI ruleset
+    assert.ok(!composed.finalRules.includes('DOMAIN-SUFFIX,openai.com,DIRECT'));
+    assert.ok(composed.finalRules.includes('DOMAIN-SUFFIX,openai.com,🤖 AI 服务'));
+
+    const pipeline = analyzeRulePipeline(lite, ctx);
+    assert.equal(pipeline.stages.some((s) => s.kind === 'custom_rules'), false);
   });
 });

@@ -56,7 +56,7 @@ const navItems: { key: NavKey; label: string; icon: unknown }[] = [
   { key: 'nodes', label: '自建与链式代理', icon: GitFork },
   { key: 'rules', label: '规则集与自定义规则', icon: Shield },
   { key: 'groups', label: '策略组与模板', icon: Layers },
-  { key: 'profiles', label: '订阅方案与排序', icon: Link2 },
+  { key: 'profiles', label: '订阅方案与 Token', icon: Link2 },
   { key: 'settings', label: '系统设置', icon: Settings },
 ];
 

@@ -116,6 +116,9 @@ export interface ProfileItem {
   source_ids: string[];
   include_custom_nodes: boolean;
   include_chains: boolean;
+  include_custom_rules: boolean;
+  node_include_regex: string;
+  node_exclude_regex: string;
   source_order: string[];
   auto_sort_mode: 'none' | 'region_natural' | 'name_natural';
   node_order: string[];
@@ -132,6 +135,25 @@ export interface ProfileItem {
   force_no_resolve: boolean;
   force_udp: 'inherit' | 'true' | 'false';
   dedupe_nodes: boolean;
+}
+
+export interface ProfileTokenItem {
+  id: string;
+  profile_id: string;
+  profile_name: string;
+  profile_slug: string;
+  profile_enabled: boolean;
+  name: string;
+  token: string;
+  enabled: boolean;
+  expires_at: number | null;
+  note: string;
+  hit_count: number;
+  last_used_at: number | null;
+  last_ip: string;
+  last_ua: string;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface ProfileNodeItem {

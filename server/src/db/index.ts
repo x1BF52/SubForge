@@ -10,6 +10,7 @@ import type {
   CustomNodeRecord,
   CustomRuleRecord,
   ProfileRecord,
+  ProfileTokenRecord,
   ProxyGroupRecord,
   ProxyGroupType,
   ProxyNode,
@@ -205,6 +206,22 @@ export function initDatabase(dbPath?: string): DatabaseSync {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS profile_tokens (
+      id TEXT PRIMARY KEY,
+      profile_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      token TEXT NOT NULL UNIQUE,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      expires_at INTEGER,
+      note TEXT DEFAULT '',
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      last_used_at INTEGER,
+      last_ip TEXT DEFAULT '',
+      last_ua TEXT DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       profile_id TEXT DEFAULT '',
@@ -222,6 +239,7 @@ export function initDatabase(dbPath?: string): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_profile_tokens_profile ON profile_tokens(profile_id);
   `);
 
   runSchemaMigrations(db);
@@ -304,6 +322,9 @@ function runSchemaMigrations(db: DatabaseSync): void {
   ensureColumn('profiles', 'force_no_resolve', 'force_no_resolve INTEGER NOT NULL DEFAULT 0');
   ensureColumn('profiles', 'force_udp', "force_udp TEXT NOT NULL DEFAULT 'inherit'");
   ensureColumn('profiles', 'dedupe_nodes', 'dedupe_nodes INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'include_custom_rules', 'include_custom_rules INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('profiles', 'node_include_regex', "node_include_regex TEXT NOT NULL DEFAULT ''");
+  ensureColumn('profiles', 'node_exclude_regex', "node_exclude_regex TEXT NOT NULL DEFAULT ''");
 
   // Custom rules: top (before rulesets) vs bottom (after rulesets, before MATCH)
   ensureColumn('custom_rules', 'position', "position TEXT NOT NULL DEFAULT 'top'");
@@ -626,6 +647,9 @@ function mapProfile(row: Record<string, unknown>): ProfileRecord {
     source_ids: safeJsonParse<string[]>(row.source_ids, []),
     include_custom_nodes: Boolean(row.include_custom_nodes),
     include_chains: Boolean(row.include_chains),
+    include_custom_rules: row.include_custom_rules === undefined ? true : Boolean(row.include_custom_rules),
+    node_include_regex: String(row.node_include_regex || ''),
+    node_exclude_regex: String(row.node_exclude_regex || ''),
     source_order: safeJsonParse<string[]>(row.source_order, ['chains', 'custom']),
     auto_sort_mode: (row.auto_sort_mode as AutoSortMode) || 'none',
     node_order: safeJsonParse<string[]>(row.node_order, []),
@@ -645,6 +669,72 @@ function mapProfile(row: Record<string, unknown>): ProfileRecord {
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
   };
+}
+
+function mapProfileToken(row: Record<string, unknown>): ProfileTokenRecord {
+  return {
+    id: String(row.id),
+    profile_id: String(row.profile_id),
+    name: String(row.name),
+    token: String(row.token),
+    enabled: Boolean(row.enabled),
+    expires_at: row.expires_at ? Number(row.expires_at) : null,
+    note: String(row.note || ''),
+    hit_count: Number(row.hit_count || 0),
+    last_used_at: row.last_used_at ? Number(row.last_used_at) : null,
+    last_ip: String(row.last_ip || ''),
+    last_ua: String(row.last_ua || ''),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
+}
+
+export function listProfileTokens(): ProfileTokenRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM profile_tokens ORDER BY created_at DESC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapProfileToken);
+}
+
+export function getProfileToken(id: string): ProfileTokenRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM profile_tokens WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapProfileToken(row) : null;
+}
+
+export function isTokenInUse(
+  token: string,
+  excludeProfileId?: string,
+  excludeTokenId?: string,
+): boolean {
+  const pRow = excludeProfileId
+    ? getDb()
+        .prepare('SELECT 1 FROM profiles WHERE token = ? AND id != ? LIMIT 1')
+        .get(token, excludeProfileId)
+    : getDb().prepare('SELECT 1 FROM profiles WHERE token = ? LIMIT 1').get(token);
+  if (pRow) return true;
+
+  const tRow = excludeTokenId
+    ? getDb()
+        .prepare('SELECT 1 FROM profile_tokens WHERE token = ? AND id != ? LIMIT 1')
+        .get(token, excludeTokenId)
+    : getDb().prepare('SELECT 1 FROM profile_tokens WHERE token = ? LIMIT 1').get(token);
+  return Boolean(tRow);
+}
+
+export function recordProfileTokenHit(id: string, ip: string, ua: string): void {
+  getDb()
+    .prepare(`
+      UPDATE profile_tokens
+      SET hit_count = hit_count + 1, last_used_at = ?, last_ip = ?, last_ua = ?
+      WHERE id = ?
+    `)
+    .run(Date.now(), ip, ua, id);
+}
+
+export function deleteProfileTokensByProfile(profileId: string): void {
+  getDb().prepare('DELETE FROM profile_tokens WHERE profile_id = ?').run(profileId);
 }
 
 export function insertAuditLog(entry: Omit<AuditLogRecord, 'id' | 'created_at'>): void {
