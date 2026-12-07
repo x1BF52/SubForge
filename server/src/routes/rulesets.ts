@@ -9,6 +9,7 @@ import {
   listRulesets,
 } from '../db/index.js';
 import { validateCustomRuleInput } from '../parsers/ruleset.js';
+import { parseSubconverterIni } from '../parsers/subconverterIni.js';
 import { syncAllRulesets, syncRuleset } from '../services/sync.js';
 
 const VALID_FORMATS = new Set(['auto', 'classical', 'domain', 'ipcidr', 'list']);
@@ -60,13 +61,16 @@ rulesetRoutes.post('/rulesets', async (c) => {
   const maxOrderRow = getDb()
     .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM rulesets')
     .get() as { m: number };
+  const maxFlowRow = getDb()
+    .prepare('SELECT COALESCE(MAX(flow_order), 99990) AS m FROM rulesets')
+    .get() as { m: number };
 
   getDb()
     .prepare(`
       INSERT INTO rulesets (
         id, name, url, target, format, enabled, use_mirror, fetch_proxy, no_resolve,
-        sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sort_order, flow_order, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       id,
@@ -79,6 +83,7 @@ rulesetRoutes.post('/rulesets', async (c) => {
       String(body.fetch_proxy || '').trim(),
       body.no_resolve === false ? 0 : 1,
       maxOrderRow.m + 1,
+      maxFlowRow.m + 10,
       now,
       now,
     );
@@ -103,9 +108,221 @@ rulesetRoutes.post('/rulesets', async (c) => {
 rulesetRoutes.put('/rulesets/reorder', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { ids?: string[] };
   const ids = Array.isArray(body.ids) ? body.ids : [];
-  const stmt = getDb().prepare('UPDATE rulesets SET sort_order = ? WHERE id = ?');
-  ids.forEach((id, idx) => stmt.run(idx, String(id)));
+  // Preserve existing rulesets' flow_order slots while swapping which ruleset occupies each slot
+  const currentSlots = getDb()
+    .prepare('SELECT flow_order FROM rulesets ORDER BY flow_order ASC, sort_order ASC')
+    .all() as { flow_order: number }[];
+  const stmt = getDb().prepare('UPDATE rulesets SET sort_order = ?, flow_order = ? WHERE id = ?');
+  ids.forEach((id, idx) => {
+    const slotFlow = currentSlots[idx]?.flow_order ?? 100000 + idx * 10;
+    stmt.run(idx, slotFlow, String(id));
+  });
   return c.json({ ok: true });
+});
+
+// Unified interleaved pipeline reorder across custom rules ('cr:<id>') and rulesets ('rs:<id>')
+rulesetRoutes.put('/rule-pipeline/reorder', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { itemKeys?: string[] };
+  const keys = Array.isArray(body.itemKeys) ? body.itemKeys.map(String) : [];
+  if (keys.length === 0) return c.json({ error: 'itemKeys 不能为空' }, 400);
+
+  const db = getDb();
+  const updCr = db.prepare('UPDATE custom_rules SET flow_order = ? WHERE id = ?');
+  const updRs = db.prepare('UPDATE rulesets SET flow_order = ? WHERE id = ?');
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    let seq = 10;
+    for (const key of keys) {
+      if (key.startsWith('cr:')) {
+        updCr.run(seq, key.slice(3));
+        seq += 10;
+      } else if (key.startsWith('rs:')) {
+        updRs.run(seq, key.slice(3));
+        seq += 10;
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return c.json({ ok: true });
+});
+
+// One-click subconverter .ini template importer (groups + interleaved custom rules & remote rulesets)
+rulesetRoutes.post('/rulesets/import-ini', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    content?: string;
+    replaceGroups?: boolean;
+    replaceRules?: boolean;
+    syncNow?: boolean;
+  };
+  const content = String(body.content || '').trim();
+  if (!content) return c.json({ error: '请粘贴或上传 .ini 模板内容' }, 400);
+
+  const parsed = parseSubconverterIni(content);
+  if (parsed.groups.length === 0 && parsed.flowItems.length === 0) {
+    return c.json({ error: '未能从 .ini 内容中识别出任何策略组或规则' }, 400);
+  }
+
+  const replaceGroups = body.replaceGroups !== false;
+  const replaceRules = body.replaceRules !== false;
+  const now = Date.now();
+  const db = getDb();
+
+  const createdRulesetIds: string[] = [];
+
+  db.exec('BEGIN TRANSACTION');
+  try {
+    if (parsed.groups.length > 0) {
+      if (replaceGroups) {
+        db.exec('DELETE FROM proxy_groups');
+      }
+      const existingNames = new Set(
+        (db.prepare('SELECT name FROM proxy_groups').all() as { name: string }[]).map((r) => r.name),
+      );
+      const maxG = db
+        .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM proxy_groups')
+        .get() as { m: number };
+      let gOrder = maxG.m + 1;
+
+      const insertGroup = db.prepare(`
+        INSERT INTO proxy_groups (
+          id, name, type, include_sources, filter_regex, exclude_regex, static_proxies,
+          include_all_proxies, url, interval, tolerance, lazy, strategy, enabled, sort_order, created_at
+        ) VALUES (?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?)
+      `);
+
+      for (const g of parsed.groups) {
+        if (existingNames.has(g.name)) continue;
+        existingNames.add(g.name);
+        insertGroup.run(
+          genId('grp'),
+          g.name,
+          g.type,
+          g.filter_regex,
+          g.exclude_regex,
+          JSON.stringify(g.static_proxies),
+          g.include_all_proxies ? 1 : 0,
+          g.url,
+          g.interval,
+          g.tolerance,
+          g.strategy,
+          gOrder++,
+          now,
+        );
+      }
+    }
+
+    if (parsed.flowItems.length > 0) {
+      if (replaceRules) {
+        db.exec('DELETE FROM custom_rules');
+        db.exec('DELETE FROM rulesets');
+      }
+
+      const maxFlowCr = db
+        .prepare('SELECT COALESCE(MAX(flow_order), 0) AS m FROM custom_rules')
+        .get() as { m: number };
+      const maxFlowRs = db
+        .prepare('SELECT COALESCE(MAX(flow_order), 0) AS m FROM rulesets')
+        .get() as { m: number };
+      const baseFlowOffset = replaceRules ? 0 : Math.max(maxFlowCr.m, maxFlowRs.m);
+
+      const maxCrSort = db
+        .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM custom_rules')
+        .get() as { m: number };
+      const maxRsSort = db
+        .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM rulesets')
+        .get() as { m: number };
+      let crSort = maxCrSort.m + 1;
+      let rsSort = maxRsSort.m + 1;
+
+      const insertCr = db.prepare(`
+        INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, flow_order, created_at)
+        VALUES (?, ?, ?, ?, ?, 'top', ?, 1, ?, ?, ?)
+      `);
+      const insertRs = db.prepare(`
+        INSERT INTO rulesets (id, name, url, target, format, enabled, use_mirror, fetch_proxy, no_resolve, cached_rules, rule_count, last_status, sort_order, flow_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 1, 1, '', ?, '[]', 0, 'never', ?, ?, ?, ?)
+      `);
+
+      for (const item of parsed.flowItems) {
+        const flowOrder = baseFlowOffset + item.flow_order;
+        if (item.kind === 'custom_rule') {
+          insertCr.run(
+            genId('cr'),
+            item.rule_type,
+            item.payload,
+            item.target,
+            item.no_resolve ? 1 : 0,
+            item.comment,
+            crSort++,
+            flowOrder,
+            now,
+          );
+        } else {
+          const rsId = genId('rs');
+          insertRs.run(
+            rsId,
+            item.name,
+            item.url,
+            item.target,
+            item.format,
+            item.no_resolve ? 1 : 0,
+            rsSort++,
+            flowOrder,
+            now,
+            now,
+          );
+          createdRulesetIds.push(rsId);
+        }
+      }
+    }
+
+    // Update profiles' final_target & reset stale ruleset_ids/group_ids filters when replacing
+    if (parsed.finalTarget) {
+      if (replaceRules || replaceGroups) {
+        db.prepare(
+          "UPDATE profiles SET final_target = ?, ruleset_ids = '[]', group_ids = '[]', updated_at = ?",
+        ).run(parsed.finalTarget, now);
+      } else {
+        db.prepare('UPDATE profiles SET final_target = ?, updated_at = ?').run(
+          parsed.finalTarget,
+          now,
+        );
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  let syncSummary: { ok: number; total: number; failed: string[] } | null = null;
+  if (body.syncNow && createdRulesetIds.length > 0) {
+    let ok = 0;
+    const failed: string[] = [];
+    for (const rsId of createdRulesetIds) {
+      const res = await syncRuleset(rsId);
+      if (res.ok) ok++;
+      else failed.push(`${res.ruleset.name}: ${res.error || '拉取失败'}`);
+    }
+    syncSummary = { ok, total: createdRulesetIds.length, failed };
+  }
+
+  return c.json(
+    {
+      importedGroups: parsed.groups.length,
+      importedCustomRules: parsed.flowItems.filter((i) => i.kind === 'custom_rule').length,
+      importedRulesets: createdRulesetIds.length,
+      finalTarget: parsed.finalTarget,
+      warnings: parsed.warnings,
+      sync: syncSummary,
+    },
+    201,
+  );
 });
 
 rulesetRoutes.put('/rulesets/:id', async (c) => {
@@ -222,10 +439,31 @@ rulesetRoutes.post('/custom-rules', async (c) => {
     .get() as { m: number };
   const id = genId('cr');
   const position = body.position === 'bottom' ? 'bottom' : 'top';
+  const flowOrder =
+    position === 'bottom'
+      ? Math.max(
+          200000,
+          Number(
+            (
+              getDb()
+                .prepare('SELECT COALESCE(MAX(flow_order), 200000) AS m FROM custom_rules')
+                .get() as { m: number }
+            ).m,
+          ),
+          Number(
+            (
+              getDb()
+                .prepare('SELECT COALESCE(MAX(flow_order), 100000) AS m FROM rulesets')
+                .get() as { m: number }
+            ).m,
+          ),
+        ) + 10
+      : 1000 + maxOrderRow.m + 1;
+
   getDb()
     .prepare(`
-      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, flow_order, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       id,
@@ -237,6 +475,7 @@ rulesetRoutes.post('/custom-rules', async (c) => {
       String(body.comment || '').trim(),
       body.enabled === false ? 0 : 1,
       maxOrderRow.m + 1,
+      flowOrder,
       Date.now(),
     );
 
@@ -330,10 +569,30 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
       .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM custom_rules')
       .get() as { m: number };
     let order = maxOrderRow.m + 1;
+    let flowBase =
+      position === 'bottom'
+        ? Math.max(
+            200000,
+            Number(
+              (
+                db
+                  .prepare('SELECT COALESCE(MAX(flow_order), 200000) AS m FROM custom_rules')
+                  .get() as { m: number }
+              ).m,
+            ),
+            Number(
+              (
+                db
+                  .prepare('SELECT COALESCE(MAX(flow_order), 100000) AS m FROM rulesets')
+                  .get() as { m: number }
+              ).m,
+            ),
+          ) + 10
+        : 1000 + order;
 
     const insert = db.prepare(`
-      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+      INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, flow_order, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
     `);
 
     for (const r of parsed) {
@@ -346,6 +605,7 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
         position,
         r.comment,
         order++,
+        flowBase++,
         now,
       );
     }
@@ -418,10 +678,17 @@ rulesetRoutes.put('/custom-rules/:id', async (c) => {
         ? 'bottom'
         : 'top';
 
+  const nextFlowOrder =
+    body.position !== undefined && position !== existing.position
+      ? position === 'bottom'
+        ? 250000 + Number(existing.sort_order || 0)
+        : 1000 + Number(existing.sort_order || 0)
+      : Number(existing.flow_order || 1000);
+
   getDb()
     .prepare(`
       UPDATE custom_rules
-      SET rule_type = ?, payload = ?, target = ?, no_resolve = ?, position = ?, comment = ?, enabled = ?
+      SET rule_type = ?, payload = ?, target = ?, no_resolve = ?, position = ?, comment = ?, enabled = ?, flow_order = ?
       WHERE id = ?
     `)
     .run(
@@ -432,6 +699,7 @@ rulesetRoutes.put('/custom-rules/:id', async (c) => {
       position,
       body.comment !== undefined ? String(body.comment).trim() : String(existing.comment || ''),
       body.enabled !== undefined ? (body.enabled ? 1 : 0) : Number(existing.enabled),
+      nextFlowOrder,
       id,
     );
   return c.json({ items: listCustomRules() });

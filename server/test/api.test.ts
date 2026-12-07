@@ -152,5 +152,53 @@ describe('Auth & API Integration', () => {
     assert.equal(sim.matched, true);
     assert.equal(sim.target, 'DIRECT');
     assert.equal(sim.matchedStageName, '置顶自定义规则');
+
+    // 13. Import subconverter .ini template via API and reorder pipeline stages
+    const sampleIni = `
+[custom]
+ruleset=全球直连,[]DOMAIN-SUFFIX,home.local
+ruleset=广告轻,https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/BanAD.list,86400
+ruleset=非标端口,[]DST-PORT,1-79
+ruleset=漏网之鱼,[]FINAL
+custom_proxy_group=手动选择\`select\`.*
+custom_proxy_group=非标端口\`select\`[]手动选择\`[]全球直连
+custom_proxy_group=漏网之鱼\`select\`[]手动选择\`[]全球直连
+custom_proxy_group=广告轻\`select\`[]REJECT\`[]DIRECT
+custom_proxy_group=全球直连\`select\`[]DIRECT
+`;
+    res = await app.request('/api/rulesets/import-ini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        content: sampleIni,
+        replaceGroups: true,
+        replaceRules: true,
+        syncNow: false,
+      }),
+    });
+    assert.equal(res.status, 201);
+    const iniRes = (await res.json()) as {
+      importedGroups: number;
+      importedCustomRules: number;
+      importedRulesets: number;
+      finalTarget: string;
+    };
+    assert.equal(iniRes.importedGroups, 5);
+    assert.equal(iniRes.importedCustomRules, 2);
+    assert.equal(iniRes.importedRulesets, 1);
+    assert.equal(iniRes.finalTarget, '漏网之鱼');
+
+    res = await app.request(`/api/profiles/${main.id}/rule-pipeline`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+    const interPipeline = (await res.json()) as {
+      stages: { kind: string; itemKeys: string[] }[];
+    };
+    // Exact interleaved order: custom #1 -> ruleset -> custom #2 -> match
+    assert.deepEqual(
+      interPipeline.stages.map((s) => s.kind),
+      ['custom_rules', 'ruleset', 'custom_rules', 'match'],
+    );
   });
 });

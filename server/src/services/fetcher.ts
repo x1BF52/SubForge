@@ -197,9 +197,12 @@ export async function assertSafeFetchTarget(rawUrl: string, viaProxy: boolean): 
  * Custom DNS lookup pinned into undici's TCP connect step so the validated IP is the exact
  * address connected to (eliminating DNS Rebinding TOCTOU while preserving TLS SNI & Host header).
  */
-function createSsrfSafeAgent(): Agent {
+function createSsrfSafeAgent(attempt = 0): Agent {
   return new Agent({
     connect: {
+      timeout: 8_000,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 1_000,
       lookup(hostname, options, callback) {
         if (config.allowPrivateFetch) {
           dns.lookup(hostname, options, callback);
@@ -220,13 +223,26 @@ function createSsrfSafeAgent(): Agent {
               return;
             }
           }
+          // Prefer IPv4 before IPv6 and rotate across retry attempts so a single blackholed
+          // CDN Anycast IP does not fail the fetch.
+          const v4 = addresses
+            .filter((a) => a.family === 4)
+            .sort((a, b) => a.address.localeCompare(b.address));
+          const v6 = addresses
+            .filter((a) => a.family === 6)
+            .sort((a, b) => a.address.localeCompare(b.address));
+          const rotatedV4 =
+            v4.length > 1
+              ? [...v4.slice(attempt % v4.length), ...v4.slice(0, attempt % v4.length)]
+              : v4;
+          const ordered = [...rotatedV4, ...v6];
           if (options && typeof options === 'object' && options.all) {
             (callback as (err: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(
               null,
-              addresses,
+              ordered,
             );
           } else {
-            const first = addresses[0];
+            const first = ordered[0];
             callback(null, first.address, first.family);
           }
         });
@@ -386,74 +402,97 @@ export async function fetchText(rawUrl: string, options: FetchOptions = {}): Pro
   }
 
   const viaHttpProxy = Boolean(proxyUrl && /^https?:\/\//i.test(proxyUrl));
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const dispatcher = viaHttpProxy ? new ProxyAgent(proxyUrl) : createSsrfSafeAgent();
+  const maxAttempts = viaHttpProxy ? 2 : 3;
+  let lastError: unknown;
 
-  try {
-    let currentUrl = effectiveUrl;
-    let response: Awaited<ReturnType<typeof undiciFetch>> | null = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const dispatcher = viaHttpProxy ? new ProxyAgent(proxyUrl) : createSsrfSafeAgent(attempt);
 
-    // Manually follow redirects so EVERY hop is validated against SSRF rules
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      // Pre-validate URL syntax, hostnames, and literal IPs; for direct fetch,
-      // createSsrfSafeAgent() also pins the verified IP during TCP connect (no DNS Rebinding TOCTOU).
-      await assertSafeFetchTarget(currentUrl, viaHttpProxy);
+    try {
+      let currentUrl = effectiveUrl;
+      let response: Awaited<ReturnType<typeof undiciFetch>> | null = null;
 
-      response = await undiciFetch(currentUrl, {
-        method: 'GET',
-        headers: {
-          'User-Agent': userAgent,
-          Accept: '*/*',
-        },
-        dispatcher,
-        signal: controller.signal,
-        redirect: 'manual',
+      // Manually follow redirects so EVERY hop is validated against SSRF rules
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        // Pre-validate URL syntax, hostnames, and literal IPs; for direct fetch,
+        // createSsrfSafeAgent() also pins the verified IP during TCP connect (no DNS Rebinding TOCTOU).
+        await assertSafeFetchTarget(currentUrl, viaHttpProxy);
+
+        response = await undiciFetch(currentUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': userAgent,
+            Accept: '*/*',
+          },
+          dispatcher,
+          signal: controller.signal,
+          redirect: 'manual',
+        });
+
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          const location = response.headers.get('location');
+          await response.body?.cancel().catch(() => {});
+          if (!location) break;
+          if (hop === MAX_REDIRECTS) {
+            throw new Error('Too many redirects');
+          }
+          currentUrl = new URL(location, currentUrl).toString();
+          continue;
+        }
+        break;
+      }
+
+      if (!response) {
+        throw new Error('No response received');
+      }
+
+      const contentLength = Number(response.headers.get('content-length') || 0);
+      if (contentLength > config.maxFetchBytes) {
+        controller.abort();
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`Response exceeded max size (${config.maxFetchBytes} bytes)`);
+      }
+
+      const text = await readStreamWithLimit(
+        response.body as ReadableStream<Uint8Array> | null,
+        config.maxFetchBytes,
+        controller,
+      );
+
+      const headers: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
       });
 
-      if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const location = response.headers.get('location');
-        await response.body?.cancel().catch(() => {});
-        if (!location) break;
-        if (hop === MAX_REDIRECTS) {
-          throw new Error('Too many redirects');
-        }
-        currentUrl = new URL(location, currentUrl).toString();
-        continue;
+      return {
+        status: response.status,
+        text,
+        headers,
+        finalUrl: currentUrl,
+      };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      // Do not retry SSRF / size / invalid URL errors
+      if (
+        msg.includes('安全限制') ||
+        msg.includes('SSRF') ||
+        msg.includes('Unsupported URL') ||
+        msg.includes('exceeded max size') ||
+        msg.includes('Too many redirects')
+      ) {
+        throw err;
       }
-      break;
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+      }
+    } finally {
+      clearTimeout(timer);
+      await dispatcher.close().catch(() => {});
     }
-
-    if (!response) {
-      throw new Error('No response received');
-    }
-
-    const contentLength = Number(response.headers.get('content-length') || 0);
-    if (contentLength > config.maxFetchBytes) {
-      controller.abort();
-      await response.body?.cancel().catch(() => {});
-      throw new Error(`Response exceeded max size (${config.maxFetchBytes} bytes)`);
-    }
-
-    const text = await readStreamWithLimit(
-      response.body as ReadableStream<Uint8Array> | null,
-      config.maxFetchBytes,
-      controller,
-    );
-
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => {
-      headers[key.toLowerCase()] = value;
-    });
-
-    return {
-      status: response.status,
-      text,
-      headers,
-      finalUrl: currentUrl,
-    };
-  } finally {
-    clearTimeout(timer);
-    await dispatcher.close().catch(() => {});
   }
+
+  throw lastError instanceof Error ? lastError : new Error('fetch failed');
 }

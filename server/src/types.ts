@@ -86,6 +86,7 @@ export interface RulesetRecord {
   last_status: 'never' | 'ok' | 'error';
   last_error: string;
   sort_order: number;
+  flow_order: number;
   created_at: number;
   updated_at: number;
 }
@@ -100,6 +101,7 @@ export interface CustomRuleRecord {
   comment: string;
   enabled: boolean;
   sort_order: number;
+  flow_order: number;
   created_at: number;
 }
 
@@ -204,6 +206,7 @@ export interface RulePipelineStage {
   kind: 'custom_rules' | 'ruleset' | 'match';
   name: string;
   target: string;
+  itemKeys: string[]; // e.g. ['cr:id1', 'cr:id2'] or ['rs:id1'] for drag/move reordering
   totalRules: number;
   effectiveRules: number;
   shadowedCount: number;

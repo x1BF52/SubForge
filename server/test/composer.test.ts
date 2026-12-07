@@ -120,6 +120,7 @@ function makeContext(): ComposeContextData {
         last_status: 'ok',
         last_error: '',
         sort_order: 0,
+        flow_order: 100000,
         created_at: now,
         updated_at: now,
       },
@@ -135,6 +136,7 @@ function makeContext(): ComposeContextData {
         comment: '置顶覆盖',
         enabled: true,
         sort_order: 0,
+        flow_order: 1000,
         created_at: now,
       },
     ],
@@ -523,11 +525,11 @@ describe('Mihomo Composer Engine', () => {
     const pipeline = analyzeRulePipeline(profile, ctx);
     const rsStage = pipeline.stages.find((s) => s.name === 'OpenAI')!;
     assert.equal(rsStage.shadowedCount, 1);
-    assert.equal(rsStage.shadowedSamples[0].overriddenBy, '置顶自定义规则');
+    assert.ok(rsStage.shadowedSamples[0].overriddenBy.includes('自定义规则'));
 
     // Simulator hits top custom rule for api.openai.com -> DIRECT, and OpenAI CIDR for 1.1.1.8 -> AI 服务
     const simDomain = simulateRuleMatch(profile, 'https://api.openai.com/v1/chat', undefined, ctx);
-    assert.equal(simDomain.matchedStageName, '置顶自定义规则');
+    assert.ok(simDomain.matchedStageName.includes('自定义规则'));
     assert.equal(simDomain.target, 'DIRECT');
 
     const simIp = simulateRuleMatch(profile, '1.1.1.8', undefined, ctx);
@@ -556,6 +558,7 @@ describe('Mihomo Composer Engine', () => {
       comment: '兜底前直连',
       enabled: true,
       sort_order: 1,
+      flow_order: 200000,
       created_at: Date.now(),
     });
 

@@ -121,6 +121,15 @@ const bulkMode = ref<'append' | 'replace'>('append');
 const bulkPosition = ref<'top' | 'bottom'>('top');
 const ruleFileInput = ref<HTMLInputElement | null>(null);
 
+// Subconverter .ini import modal
+const iniOpen = ref(false);
+const iniText = ref('');
+const iniReplaceGroups = ref(true);
+const iniReplaceRules = ref(true);
+const iniSyncNow = ref(true);
+const iniImporting = ref(false);
+const iniFileInput = ref<HTMLInputElement | null>(null);
+
 const ruleTypes = [
   'DOMAIN-SUFFIX',
   'DOMAIN',
@@ -203,6 +212,87 @@ async function runSimulation(sample?: string) {
 
 function getSimStepForStage(stageId: string) {
   return simResult.value?.steps.find((s) => s.stageId === stageId) || null;
+}
+
+async function movePipelineStage(idx: number, delta: number) {
+  const nonMatchCount = pipelineStages.value.filter((s) => s.kind !== 'match').length;
+  const targetIdx = idx + delta;
+  if (idx < 0 || idx >= nonMatchCount || targetIdx < 0 || targetIdx >= nonMatchCount) return;
+
+  const prev = [...pipelineStages.value];
+  const movable = pipelineStages.value.slice(0, nonMatchCount);
+  const rest = pipelineStages.value.slice(nonMatchCount);
+  const [moved] = movable.splice(idx, 1);
+  movable.splice(targetIdx, 0, moved);
+  pipelineStages.value = [...movable, ...rest];
+
+  const flattenedKeys = movable.flatMap((s) => s.itemKeys);
+  try {
+    await api('/api/rule-pipeline/reorder', {
+      method: 'PUT',
+      body: { itemKeys: flattenedKeys },
+    });
+    simResult.value = null;
+    await load();
+  } catch (err) {
+    pipelineStages.value = prev;
+    notify(err instanceof Error ? err.message : '流水线重排失败', 'error');
+  }
+}
+
+function handleIniFileUpload(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  file.text().then((txt) => {
+    iniText.value = txt;
+    notify(`已读取模板文件「${file.name}」`);
+  });
+  input.value = '';
+}
+
+async function submitIniImport() {
+  if (!iniText.value.trim()) {
+    notify('请粘贴或选择 .ini 文件', 'error');
+    return;
+  }
+  if (
+    (iniReplaceGroups.value || iniReplaceRules.value) &&
+    !confirm('导入将覆盖已勾选替换的策略组/规则集与自定义规则，确定继续？')
+  ) {
+    return;
+  }
+  iniImporting.value = true;
+  try {
+    const res = await api<{
+      importedGroups: number;
+      importedCustomRules: number;
+      importedRulesets: number;
+      finalTarget: string | null;
+      warnings: string[];
+      sync: { ok: number; total: number; failed: string[] } | null;
+    }>('/api/rulesets/import-ini', {
+      method: 'POST',
+      body: {
+        content: iniText.value,
+        replaceGroups: iniReplaceGroups.value,
+        replaceRules: iniReplaceRules.value,
+        syncNow: iniSyncNow.value,
+      },
+    });
+    const syncMsg = res.sync ? `，远程规则集同步 ${res.sync.ok}/${res.sync.total} 成功` : '';
+    notify(
+      `导入完成：${res.importedGroups} 个策略组、${res.importedCustomRules} 条内联规则、${res.importedRulesets} 个远程规则集${syncMsg}`,
+    );
+    iniOpen.value = false;
+    iniText.value = '';
+    simResult.value = null;
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '导入 .ini 失败', 'error');
+  } finally {
+    iniImporting.value = false;
+  }
 }
 
 // --- Preset Catalog ---
@@ -507,6 +597,10 @@ onMounted(load);
         <p class="text-xs text-slate-500">支持图形化规则匹配测试、一键添加精选规则集（含去广告）及 YAML/TXT 规则导入导出。</p>
       </div>
       <div class="flex flex-wrap gap-2">
+        <button type="button" class="btn btn-secondary btn-sm" @click="iniOpen = true">
+          <Upload class="h-3.5 w-3.5" />
+          导入 .ini 模板
+        </button>
         <template v-if="activeTab === 'visual'">
           <button type="button" class="btn btn-secondary btn-sm" @click="exportComposedRules('yaml')">
             <Download class="h-3.5 w-3.5" />
@@ -722,7 +816,7 @@ onMounted(load);
                   </Badge>
                 </div>
 
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-1.5">
                   <button
                     v-if="stage.shadowedCount > 0"
                     type="button"
@@ -733,6 +827,26 @@ onMounted(load);
                     {{ stage.shadowedCount }} 条被上层覆盖
                     <ChevronDown class="h-3 w-3" />
                   </button>
+                  <template v-if="stage.kind !== 'match'">
+                    <button
+                      type="button"
+                      class="rounded border border-slate-200 bg-white p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35 cursor-pointer"
+                      title="提高此规则层优先级（上移）"
+                      :disabled="idx === 0"
+                      @click="movePipelineStage(idx, -1)"
+                    >
+                      <ArrowUp class="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded border border-slate-200 bg-white p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35 cursor-pointer"
+                      title="降低此规则层优先级（下移）"
+                      :disabled="idx >= pipelineStages.filter((s) => s.kind !== 'match').length - 1"
+                      @click="movePipelineStage(idx, 1)"
+                    >
+                      <ArrowDown class="h-3.5 w-3.5" />
+                    </button>
+                  </template>
                 </div>
               </div>
 
@@ -1108,6 +1222,56 @@ onMounted(load);
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="bulkOpen = false">取消</button>
         <button type="button" class="btn btn-primary" @click="submitBulkRules">开始导入</button>
+      </template>
+    </Modal>
+
+    <!-- Subconverter .ini Template Import Modal -->
+    <Modal :open="iniOpen" title="一键导入 subconverter .ini 模板" max-width="max-w-2xl" @close="iniOpen = false">
+      <div class="space-y-3.5">
+        <p class="text-xs text-slate-500">
+          自动解析 <code class="bg-slate-100 px-1 rounded">custom_proxy_group=</code> 与 <code class="bg-slate-100 px-1 rounded">ruleset=</code>，严格保留单条规则与远程规则集的交错顺序，自动将 jsDelivr 与 <code class="bg-slate-100 px-1 rounded">.mrs</code> 转为同目录 <code class="bg-slate-100 px-1 rounded">.yaml</code> 文本源以便全量内联。
+        </p>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-4 text-xs text-slate-700">
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input v-model="iniReplaceGroups" type="checkbox" class="rounded border-slate-300" />
+              替换现有策略组
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input v-model="iniReplaceRules" type="checkbox" class="rounded border-slate-300" />
+              替换现有规则与规则集
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input v-model="iniSyncNow" type="checkbox" class="rounded border-slate-300" />
+              导入后立即拉取全部远程规则集
+            </label>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" @click="iniFileInput?.click()">
+            <Upload class="h-3.5 w-3.5" />
+            选择 .ini 文件
+          </button>
+          <input
+            ref="iniFileInput"
+            type="file"
+            accept=".ini,.txt,text/plain"
+            class="hidden"
+            @change="handleIniFileUpload"
+          />
+        </div>
+
+        <textarea
+          v-model="iniText"
+          rows="11"
+          class="input font-mono text-xs"
+          placeholder="[custom]&#10;ruleset=全球直连,[]GEOSITE,private&#10;ruleset=全球直连,clash-domain:https://...&#10;...&#10;custom_proxy_group=手动选择`select`[]自动选择`.*"
+        />
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="iniOpen = false">取消</button>
+        <button type="button" class="btn btn-primary" :disabled="iniImporting" @click="submitIniImport">
+          {{ iniImporting ? '正在导入并同步...' : '一键导入模板' }}
+        </button>
       </template>
     </Modal>
 

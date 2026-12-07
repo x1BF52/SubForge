@@ -186,6 +186,7 @@ export interface RulePipelineStage {
   kind: 'custom_rules' | 'ruleset' | 'match';
   name: string;
   target: string;
+  itemKeys: string[];
   totalRules: number;
   effectiveRules: number;
   shadowedCount: number;

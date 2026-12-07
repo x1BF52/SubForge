@@ -719,47 +719,62 @@ export function composeProfile(
     }
   };
 
-  // Top custom rules (before rulesets)
-  for (const cr of data.customRules) {
-    if (!cr.enabled || cr.position === 'bottom') continue;
-    if (cr.rule_type.toUpperCase() === 'MATCH') continue;
-    pushRule(cr.rule_type, cr.payload, cr.target, cr.no_resolve);
-  }
-
+  // Build unified interleaved rule stream sorted by flow_order ASC
   const selectedRulesetIds = new Set(profile.ruleset_ids);
   const activeRulesets = data.rulesets.filter(
     (rs) => rs.enabled && (selectedRulesetIds.size === 0 || selectedRulesetIds.has(rs.id)),
   );
+  const activeCustomRules = data.customRules.filter(
+    (cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH',
+  );
 
-  for (const rs of activeRulesets) {
-    if (rs.cached_rules.length === 0) {
-      issues.push({
-        level: 'warning',
-        message: `规则集「${rs.name}」尚未拉取缓存，当前跳过（请在规则集页点击同步）`,
-      });
-      continue;
-    }
-    const mappedRsTarget = mapGroupName(rs.target);
-    if (!validTargets.has(mappedRsTarget)) {
-      issues.push({
-        level: 'warning',
-        message: `规则集「${rs.name}」指向的目标「${mappedRsTarget}」不存在，已回退为「${fallbackTarget}」`,
-      });
-    }
-    for (const entry of rs.cached_rules) {
-      const comma = entry.indexOf(',');
-      if (comma < 0) continue;
-      const rType = entry.slice(0, comma);
-      const rPayload = entry.slice(comma + 1);
-      pushRule(rType, rPayload, rs.target, rs.no_resolve);
-    }
-  }
+  type FlowEntry =
+    | { kind: 'cr'; order: number; subOrder: number; cr: CustomRuleRecord }
+    | { kind: 'rs'; order: number; subOrder: number; rs: RulesetRecord };
 
-  // Bottom custom rules (after rulesets, right before MATCH)
-  for (const cr of data.customRules) {
-    if (!cr.enabled || cr.position !== 'bottom') continue;
-    if (cr.rule_type.toUpperCase() === 'MATCH') continue;
-    pushRule(cr.rule_type, cr.payload, cr.target, cr.no_resolve);
+  const flow: FlowEntry[] = [
+    ...activeCustomRules.map((cr) => ({
+      kind: 'cr' as const,
+      order: cr.flow_order,
+      subOrder: cr.sort_order,
+      cr,
+    })),
+    ...activeRulesets.map((rs) => ({
+      kind: 'rs' as const,
+      order: rs.flow_order,
+      subOrder: rs.sort_order,
+      rs,
+    })),
+  ].sort((a, b) => a.order - b.order || a.subOrder - b.subOrder);
+
+  for (const item of flow) {
+    if (item.kind === 'cr') {
+      const { cr } = item;
+      pushRule(cr.rule_type, cr.payload, cr.target, cr.no_resolve);
+    } else {
+      const { rs } = item;
+      if (rs.cached_rules.length === 0) {
+        issues.push({
+          level: 'warning',
+          message: `规则集「${rs.name}」尚未拉取缓存，当前跳过（请在规则集页点击同步）`,
+        });
+        continue;
+      }
+      const mappedRsTarget = mapGroupName(rs.target);
+      if (!validTargets.has(mappedRsTarget)) {
+        issues.push({
+          level: 'warning',
+          message: `规则集「${rs.name}」指向的目标「${mappedRsTarget}」不存在，已回退为「${fallbackTarget}」`,
+        });
+      }
+      for (const entry of rs.cached_rules) {
+        const comma = entry.indexOf(',');
+        if (comma < 0) continue;
+        const rType = entry.slice(0, comma);
+        const rPayload = entry.slice(comma + 1);
+        pushRule(rType, rPayload, rs.target, rs.no_resolve);
+      }
+    }
   }
 
   finalRules.push(`MATCH,${fallbackTarget}`);

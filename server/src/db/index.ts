@@ -307,6 +307,21 @@ function runSchemaMigrations(db: DatabaseSync): void {
 
   // Custom rules: top (before rulesets) vs bottom (after rulesets, before MATCH)
   ensureColumn('custom_rules', 'position', "position TEXT NOT NULL DEFAULT 'top'");
+
+  // Unified interleaved rule pipeline order across custom_rules and rulesets
+  const crCols = db.prepare('PRAGMA table_info("custom_rules")').all() as { name: string }[];
+  if (!crCols.some((c) => c.name === 'flow_order')) {
+    db.exec('ALTER TABLE "custom_rules" ADD COLUMN flow_order INTEGER NOT NULL DEFAULT 0');
+    db.exec(`
+      UPDATE custom_rules
+      SET flow_order = CASE WHEN position = 'bottom' THEN 200000 + sort_order ELSE 1000 + sort_order END
+    `);
+  }
+  const rsCols = db.prepare('PRAGMA table_info("rulesets")').all() as { name: string }[];
+  if (!rsCols.some((c) => c.name === 'flow_order')) {
+    db.exec('ALTER TABLE "rulesets" ADD COLUMN flow_order INTEGER NOT NULL DEFAULT 100000');
+    db.exec('UPDATE rulesets SET flow_order = 100000 + sort_order * 10');
+  }
 }
 
 function seedInitialData(db: DatabaseSync): void {
@@ -327,8 +342,8 @@ function seedInitialData(db: DatabaseSync): void {
   upsertSetting.run('ruleset_sync_interval_min', '1440');
 
   const insertRuleset = db.prepare(`
-    INSERT INTO rulesets (id, name, url, target, format, enabled, use_mirror, fetch_proxy, no_resolve, cached_rules, rule_count, last_status, sort_order, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, 1, '', ?, '[]', 0, 'never', ?, ?, ?)
+    INSERT INTO rulesets (id, name, url, target, format, enabled, use_mirror, fetch_proxy, no_resolve, cached_rules, rule_count, last_status, sort_order, flow_order, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, '', ?, '[]', 0, 'never', ?, ?, ?, ?)
   `);
   DEFAULT_RULESETS.forEach((rs, idx) => {
     insertRuleset.run(
@@ -340,6 +355,7 @@ function seedInitialData(db: DatabaseSync): void {
       rs.enabled ? 1 : 0,
       rs.no_resolve ? 1 : 0,
       idx,
+      100000 + idx * 10,
       now,
       now,
     );
@@ -512,6 +528,7 @@ function mapRuleset(row: Record<string, unknown>): RulesetRecord {
     last_status: (row.last_status as RulesetRecord['last_status']) || 'never',
     last_error: String(row.last_error || ''),
     sort_order: Number(row.sort_order || 0),
+    flow_order: Number(row.flow_order ?? 100000 + Number(row.sort_order || 0) * 10),
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
   };
@@ -519,7 +536,7 @@ function mapRuleset(row: Record<string, unknown>): RulesetRecord {
 
 export function listCustomRules(): CustomRuleRecord[] {
   const rows = getDb()
-    .prepare('SELECT * FROM custom_rules ORDER BY sort_order ASC, created_at ASC')
+    .prepare('SELECT * FROM custom_rules ORDER BY flow_order ASC, sort_order ASC, created_at ASC')
     .all() as Record<string, unknown>[];
   return rows.map((row) => ({
     id: String(row.id),
@@ -531,6 +548,7 @@ export function listCustomRules(): CustomRuleRecord[] {
     comment: String(row.comment || ''),
     enabled: Boolean(row.enabled),
     sort_order: Number(row.sort_order || 0),
+    flow_order: Number(row.flow_order ?? Number(row.sort_order || 0)),
     created_at: Number(row.created_at),
   }));
 }

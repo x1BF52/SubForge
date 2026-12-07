@@ -146,6 +146,7 @@ interface InternalStage {
   kind: 'custom_rules' | 'ruleset' | 'match';
   name: string;
   target: string;
+  itemKeys: string[];
   rules: StageRuleEntry[];
 }
 
@@ -176,70 +177,58 @@ function buildStages(
 
   const stages: InternalStage[] = [];
 
-  // Stage 1: Top custom rules
-  const enabledTopCustom = data.customRules.filter(
-    (cr) => cr.enabled && cr.position !== 'bottom' && cr.rule_type.toUpperCase() !== 'MATCH',
-  );
-  if (enabledTopCustom.length > 0) {
-    stages.push({
-      id: 'stage_custom_rules',
-      kind: 'custom_rules',
-      name: '置顶自定义规则',
-      target: '按规则指定',
-      rules: enabledTopCustom.map((cr) => {
-        const target = mapTarget(cr.target);
-        const formatted = `${cr.rule_type.toUpperCase()},${cr.payload},${target}${cr.no_resolve ? ',no-resolve' : ''}`;
-        return {
-          ruleType: cr.rule_type.toUpperCase(),
-          payload: cr.payload,
-          target,
-          formatted,
-        };
-      }),
-    });
-  }
-
-  // Stage 2..N: Enabled rulesets in exact priority order
+  // Unified interleaved stream matching composer.ts flow_order ASC
   const selectedRsIds = new Set(profile.ruleset_ids);
   const activeRulesets = data.rulesets.filter(
     (rs) => rs.enabled && (selectedRsIds.size === 0 || selectedRsIds.has(rs.id)),
   );
-
-  for (const rs of activeRulesets) {
-    const target = mapTarget(rs.target);
-    const rules: StageRuleEntry[] = [];
-    for (const entry of rs.cached_rules) {
-      const comma = entry.indexOf(',');
-      if (comma < 0) continue;
-      const rType = entry.slice(0, comma).toUpperCase();
-      const rPayload = entry.slice(comma + 1);
-      rules.push({
-        ruleType: rType,
-        payload: rPayload,
-        target,
-        formatted: `${rType},${rPayload},${target}`,
-      });
-    }
-    stages.push({
-      id: rs.id,
-      kind: 'ruleset',
-      name: rs.name,
-      target,
-      rules,
-    });
-  }
-
-  // Stage N+1: Bottom custom rules (after rulesets, right before MATCH)
-  const enabledBottomCustom = data.customRules.filter(
-    (cr) => cr.enabled && cr.position === 'bottom' && cr.rule_type.toUpperCase() !== 'MATCH',
+  const activeCustomRules = data.customRules.filter(
+    (cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH',
   );
-  if (enabledBottomCustom.length > 0) {
+
+  type FlowEntry =
+    | { kind: 'cr'; order: number; subOrder: number; cr: (typeof activeCustomRules)[number] }
+    | { kind: 'rs'; order: number; subOrder: number; rs: (typeof activeRulesets)[number] };
+
+  const flow: FlowEntry[] = [
+    ...activeCustomRules.map((cr) => ({
+      kind: 'cr' as const,
+      order: cr.flow_order,
+      subOrder: cr.sort_order,
+      cr,
+    })),
+    ...activeRulesets.map((rs) => ({
+      kind: 'rs' as const,
+      order: rs.flow_order,
+      subOrder: rs.sort_order,
+      rs,
+    })),
+  ].sort((a, b) => a.order - b.order || a.subOrder - b.subOrder);
+
+  let customBlockIndex = 0;
+  let pendingCustom: (typeof activeCustomRules)[number][] = [];
+
+  const flushPendingCustom = () => {
+    if (pendingCustom.length === 0) return;
+    customBlockIndex++;
+    const uniqueTargets = Array.from(new Set(pendingCustom.map((cr) => mapTarget(cr.target))));
+    const firstComment = pendingCustom.find((cr) => cr.comment)?.comment || '';
+    const blockName =
+      customBlockIndex === 1 && flow[0]?.kind === 'cr' && pendingCustom.every((c) => c.position !== 'bottom')
+        ? firstComment
+          ? `自定义规则 #1 · ${firstComment}`
+          : '置顶自定义规则'
+        : firstComment
+          ? `自定义规则 #${customBlockIndex} · ${firstComment}`
+          : `自定义规则段 #${customBlockIndex}`;
+
     stages.push({
-      id: 'stage_custom_rules_bottom',
+      id: `stage_custom_${customBlockIndex}`,
       kind: 'custom_rules',
-      name: '兜底前自定义规则',
-      target: '按规则指定',
-      rules: enabledBottomCustom.map((cr) => {
+      name: blockName,
+      target: uniqueTargets.length === 1 ? uniqueTargets[0] : `混合 (${uniqueTargets.length} 个目标)`,
+      itemKeys: pendingCustom.map((cr) => `cr:${cr.id}`),
+      rules: pendingCustom.map((cr) => {
         const target = mapTarget(cr.target);
         const formatted = `${cr.rule_type.toUpperCase()},${cr.payload},${target}${cr.no_resolve ? ',no-resolve' : ''}`;
         return {
@@ -250,7 +239,40 @@ function buildStages(
         };
       }),
     });
+    pendingCustom = [];
+  };
+
+  for (const item of flow) {
+    if (item.kind === 'cr') {
+      pendingCustom.push(item.cr);
+    } else {
+      flushPendingCustom();
+      const { rs } = item;
+      const target = mapTarget(rs.target);
+      const rules: StageRuleEntry[] = [];
+      for (const entry of rs.cached_rules) {
+        const comma = entry.indexOf(',');
+        if (comma < 0) continue;
+        const rType = entry.slice(0, comma).toUpperCase();
+        const rPayload = entry.slice(comma + 1);
+        rules.push({
+          ruleType: rType,
+          payload: rPayload,
+          target,
+          formatted: `${rType},${rPayload},${target}`,
+        });
+      }
+      stages.push({
+        id: rs.id,
+        kind: 'ruleset',
+        name: rs.name,
+        target,
+        itemKeys: [`rs:${rs.id}`],
+        rules,
+      });
+    }
   }
+  flushPendingCustom();
 
   // Final stage: MATCH fallback
   const finalTarget = mapTarget(profile.final_target);
@@ -259,6 +281,7 @@ function buildStages(
     kind: 'match',
     name: '兜底规则 (MATCH)',
     target: finalTarget,
+    itemKeys: [],
     rules: [
       {
         ruleType: 'MATCH',
@@ -321,6 +344,7 @@ export function analyzeRulePipeline(
       kind: stage.kind,
       name: stage.name,
       target: stage.target,
+      itemKeys: stage.itemKeys,
       totalRules: stage.rules.length,
       effectiveRules: effective,
       shadowedCount,

@@ -4,6 +4,7 @@ server/dist/
 web/dist/
 data/
 certs/
+Custom_Clash_*.ini
 *.db
 *.db-wal
 *.db-shm

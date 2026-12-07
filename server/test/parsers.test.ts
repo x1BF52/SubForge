@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { parseRulesetContent } from '../src/parsers/ruleset.js';
+import { parseSubconverterIni } from '../src/parsers/subconverterIni.js';
 import { parseSubscriptionContent, parseUserinfoHeader } from '../src/parsers/subscription.js';
 import { parseProxyUri, proxyToUri } from '../src/parsers/uri.js';
 import { applyGithubMirror, assertSafeFetchTarget, isPrivateOrReservedIp } from '../src/services/fetcher.js';
@@ -203,5 +204,56 @@ DOMAIN-KEYWORD,claude
     await assert.rejects(() => assertSafeFetchTarget('http://localhost/admin', false));
     await assert.rejects(() => assertSafeFetchTarget('http://[::1]:8080/', false));
     await assert.doesNotReject(() => assertSafeFetchTarget('https://1.1.1.1/sub', false));
+  });
+
+  it('parses subconverter .ini with exact interleaved order, groups, and .mrs -> .yaml conversion', () => {
+    const content = `
+[custom]
+ruleset=全球直连,[]GEOSITE,private
+ruleset=全球直连,clash-domain:https://testingcf.jsdelivr.net/gh/Aethersailor/Custom_OpenClash_Rules@main/rule/Custom_Direct_Domain.mrs,28800
+ruleset=全球直连,[]DST-PORT,53
+ruleset=广告轻,https://testingcf.jsdelivr.net/gh/ACL4SSR/ACL4SSR@master/Clash/BanAD.list,86400
+ruleset=AI服务,[]GEOSITE,openai
+ruleset=全球直连,clash-ipcidr:https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs,86400
+ruleset=全球直连,[]GEOIP,cn
+ruleset=非标端口,[]DST-PORT,1-79
+ruleset=漏网之鱼,[]FINAL
+
+custom_proxy_group=手动选择\`select\`[]自动选择\`.*
+custom_proxy_group=自动选择\`url-test\`.*\`http://www.gstatic.com/generate_204\`300,,50
+custom_proxy_group=AI服务\`select\`[]手动选择\`[]自动选择\`.*
+custom_proxy_group=非标端口\`select\`[]手动选择\`[]全球直连\`.*
+custom_proxy_group=漏网之鱼\`select\`[]手动选择\`[]全球直连\`.*
+custom_proxy_group=广告轻\`select\`[]REJECT\`[]DIRECT
+custom_proxy_group=全球直连\`select\`[]DIRECT
+`;
+    const parsed = parseSubconverterIni(content);
+
+    assert.equal(parsed.groups.length, 7);
+    assert.equal(parsed.finalTarget, '漏网之鱼');
+
+    const rulesets = parsed.flowItems.filter((i) => i.kind === 'ruleset');
+    const customRules = parsed.flowItems.filter((i) => i.kind === 'custom_rule');
+    assert.equal(rulesets.length, 3);
+    assert.equal(customRules.length, 5);
+
+    // Every .mrs URL was converted to .yaml text equivalent on raw.githubusercontent.com
+    const cnIpRs = rulesets.find((r) => r.url.includes('MetaCubeX/meta-rules-dat'));
+    assert.ok(cnIpRs);
+    assert.equal(
+      cnIpRs.url,
+      'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.yaml',
+    );
+    assert.equal(cnIpRs.format, 'ipcidr');
+    assert.equal(cnIpRs.no_resolve, false);
+
+    // Verify interleaved ordering: cn.yaml comes BEFORE non-standard port DST-PORT,1-79
+    const cnIdx = parsed.flowItems.findIndex(
+      (i) => i.kind === 'ruleset' && i.url.includes('MetaCubeX/meta-rules-dat'),
+    );
+    const nonStdIdx = parsed.flowItems.findIndex(
+      (i) => i.kind === 'custom_rule' && i.rule_type === 'DST-PORT' && i.payload === '1-79',
+    );
+    assert.ok(cnIdx >= 0 && nonStdIdx > cnIdx);
   });
 });
