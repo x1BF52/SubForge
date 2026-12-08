@@ -120,7 +120,7 @@ export function processSubscriptionNodes(sub: SubscriptionRecord): {
       displayName = displayName.replace(rm.regex, rm.replacement);
     }
     displayName = displayName.trim() || originalName;
-    if (sub.prefix) {
+    if (sub.prefix && !displayName.startsWith(sub.prefix.trim())) {
       displayName = `${sub.prefix}${displayName}`;
     }
 

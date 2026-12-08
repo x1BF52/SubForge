@@ -514,7 +514,7 @@ onMounted(load);
           <select v-model="chainForm.landing_key" class="select w-full" @change="autoFillChainName">
             <option value="" disabled>请选择落地节点</option>
             <option v-for="opt in landingOptions" :key="opt.key" :value="opt.key">
-              [{{ opt.group }}] {{ opt.label }} ({{ opt.type }})
+              {{ opt.label.startsWith(`[${opt.group}]`) ? opt.label : `[${opt.group}] ${opt.label}` }} ({{ opt.type }})
             </option>
           </select>
         </div>
