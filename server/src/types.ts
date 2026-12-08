@@ -34,6 +34,7 @@ export interface SubscriptionRecord {
   auto_group: boolean;
   auto_group_type: ProxyGroupType;
   auto_group_name: string;
+  auto_exclude_expired: boolean;
   cached_nodes: ProxyNode[];
   raw_node_count: number;
   userinfo: SubscriptionUserinfo;
@@ -217,6 +218,7 @@ export interface ComposedResult {
   finalRules: string[];
   ruleCount: number;
   userinfo: SubscriptionUserinfo | null;
+  nextExpireAt: number | null;
   issues: ValidationIssue[];
 }
 

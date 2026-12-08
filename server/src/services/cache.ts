@@ -11,6 +11,7 @@ export interface CachedPayload {
 
 export interface CachedProfileEntry {
   version: number;
+  expiresAt: number | null;
   nodeCount: number;
   ruleCount: number;
   issueCount: number;
@@ -61,8 +62,13 @@ export function getOrBuildProfileCache(
   profileId: string,
   builder: () => ComposedResult,
 ): CachedProfileEntry {
+  const now = Date.now();
   const existing = profileCache.get(profileId);
-  if (existing && existing.version === configVersion) {
+  if (
+    existing &&
+    existing.version === configVersion &&
+    (!existing.expiresAt || now < existing.expiresAt)
+  ) {
     // Refresh LRU position
     profileCache.delete(profileId);
     profileCache.set(profileId, existing);
@@ -72,6 +78,7 @@ export function getOrBuildProfileCache(
   const composed = builder();
   const entry: CachedProfileEntry = {
     version: configVersion,
+    expiresAt: composed.nextExpireAt ?? null,
     nodeCount: composed.activeNodes.length,
     ruleCount: composed.ruleCount,
     issueCount: composed.issues.length,

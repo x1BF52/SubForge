@@ -311,10 +311,15 @@ function runSchemaMigrations(db: DatabaseSync): void {
     }
   };
 
-  // Subscriptions: per-airport dedicated proxy-group tab options
+  // Subscriptions: per-airport dedicated proxy-group tab & expiry options
   ensureColumn('subscriptions', 'auto_group', 'auto_group INTEGER NOT NULL DEFAULT 1');
   ensureColumn('subscriptions', 'auto_group_type', "auto_group_type TEXT NOT NULL DEFAULT 'select'");
   ensureColumn('subscriptions', 'auto_group_name', "auto_group_name TEXT DEFAULT ''");
+  ensureColumn(
+    'subscriptions',
+    'auto_exclude_expired',
+    'auto_exclude_expired INTEGER NOT NULL DEFAULT 1',
+  );
 
   // Profiles: output tweak controls (emoji toggle, global no-resolve / udp / dedupe)
   ensureColumn('profiles', 'strip_group_emoji', 'strip_group_emoji INTEGER NOT NULL DEFAULT 0');
@@ -444,6 +449,8 @@ function mapSubscription(row: Record<string, unknown>): SubscriptionRecord {
     auto_group: row.auto_group === undefined ? true : Boolean(row.auto_group),
     auto_group_type: (row.auto_group_type as ProxyGroupType) || 'select',
     auto_group_name: String(row.auto_group_name || ''),
+    auto_exclude_expired:
+      row.auto_exclude_expired === undefined ? true : Boolean(row.auto_exclude_expired),
     cached_nodes: safeJsonParse<ProxyNode[]>(row.cached_nodes, []),
     raw_node_count: Number(row.raw_node_count || 0),
     userinfo: safeJsonParse<SubscriptionUserinfo>(row.userinfo, {}),

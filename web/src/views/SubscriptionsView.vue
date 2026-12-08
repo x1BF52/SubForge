@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, ref } from 'vue';
 import { Eye, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
-import { api, formatBytes, formatExpire, formatTime } from '../api';
+import { api, formatBytes, formatExpire, formatTime, getSubExpiryBadge } from '../api';
 import Badge from '../components/Badge.vue';
 import Modal from '../components/Modal.vue';
 import type { SubscriptionItem } from '../types';
@@ -33,6 +33,7 @@ const form = ref({
   auto_group: true,
   auto_group_type: 'select' as 'select' | 'url-test' | 'fallback',
   auto_group_name: '',
+  auto_exclude_expired: true,
   syncNow: true,
 });
 
@@ -96,6 +97,7 @@ function openCreate() {
     auto_group: true,
     auto_group_type: 'select',
     auto_group_name: '',
+    auto_exclude_expired: true,
     syncNow: true,
   };
   editModalOpen.value = true;
@@ -118,6 +120,7 @@ function openEdit(item: SubscriptionItem) {
     auto_group: item.auto_group ?? true,
     auto_group_type: (item.auto_group_type === 'load-balance' ? 'select' : item.auto_group_type) || 'select',
     auto_group_name: item.auto_group_name || '',
+    auto_exclude_expired: item.auto_exclude_expired !== false,
     syncNow: false,
   };
   editModalOpen.value = true;
@@ -153,6 +156,7 @@ async function save() {
       auto_group: form.value.auto_group,
       auto_group_type: form.value.auto_group_type,
       auto_group_name: form.value.auto_group_name,
+      auto_exclude_expired: form.value.auto_exclude_expired,
       syncNow: form.value.syncNow,
     };
 
@@ -311,6 +315,9 @@ onMounted(load);
                 <Badge v-else-if="item.last_status === 'error'" tone="red">拉取失败</Badge>
                 <Badge v-else tone="amber">待同步</Badge>
               </button>
+              <Badge v-if="getSubExpiryBadge(item.userinfo, item.auto_exclude_expired)" :tone="getSubExpiryBadge(item.userinfo, item.auto_exclude_expired)!.tone">
+                {{ getSubExpiryBadge(item.userinfo, item.auto_exclude_expired)!.label }}
+              </Badge>
               <Badge v-if="item.prefix" tone="blue">前缀: {{ item.prefix }}</Badge>
               <Badge v-if="item.auto_group" tone="neutral">
                 独立选项卡: {{ item.auto_group_name || `✈️ ${item.name}` }} ({{ item.auto_group_type }})
@@ -494,6 +501,10 @@ onMounted(load);
           <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
             <input v-model="form.enabled" type="checkbox" class="rounded border-slate-300" />
             启用此订阅
+          </label>
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="form.auto_exclude_expired" type="checkbox" class="rounded border-slate-300" />
+            到期或流量耗尽时自动剔除节点（续费同步后自动恢复）
           </label>
           <label v-if="!editingId" class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
             <input v-model="form.syncNow" type="checkbox" class="rounded border-slate-300" />

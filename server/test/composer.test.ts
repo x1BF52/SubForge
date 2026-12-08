@@ -63,6 +63,7 @@ function makeContext(): ComposeContextData {
         auto_group: true,
         auto_group_type: 'select',
         auto_group_name: '',
+        auto_exclude_expired: true,
         cached_nodes: [
           { name: '剩余流量 100GB', type: 'ss', server: '0.0.0.0', port: 1 },
           { name: 'US 10', type: 'trojan', server: 'us10.a', port: 443, password: 'p' },
@@ -598,5 +599,63 @@ describe('Mihomo Composer Engine', () => {
 
     const pipeline = analyzeRulePipeline(lite, ctx);
     assert.equal(pipeline.stages.some((s) => s.kind === 'custom_rules'), false);
+  });
+
+  it('auto-excludes expired and traffic-exhausted subscriptions while keeping unlimited ones', () => {
+    const ctx = makeContext();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const futureSec = nowSec + 30 * 86400;
+
+    // sub_a: valid future expiry
+    ctx.subscriptions[0].userinfo = { upload: 100, download: 200, total: 10000, expire: futureSec };
+
+    // sub_expired: expired yesterday (auto_exclude_expired = true)
+    ctx.subscriptions.push({
+      ...ctx.subscriptions[0],
+      id: 'sub_expired',
+      name: '过期机场',
+      prefix: '[EXP] ',
+      auto_exclude_expired: true,
+      userinfo: { upload: 10, download: 20, total: 5000, expire: nowSec - 86400 },
+      cached_nodes: [{ name: 'EXPIRED 1', type: 'trojan', server: 'exp.example', port: 443, password: 'p' }],
+    });
+
+    // sub_exhausted: traffic exhausted (upload + download >= total)
+    ctx.subscriptions.push({
+      ...ctx.subscriptions[0],
+      id: 'sub_exhausted',
+      name: '流量耗尽机场',
+      prefix: '[ZERO] ',
+      auto_exclude_expired: true,
+      userinfo: { upload: 600, download: 400, total: 1000, expire: futureSec },
+      cached_nodes: [{ name: 'ZERO 1', type: 'trojan', server: 'zero.example', port: 443, password: 'p' }],
+    });
+
+    // sub_unlimited: expire = 0 (unlimited time), should stay active
+    ctx.subscriptions.push({
+      ...ctx.subscriptions[0],
+      id: 'sub_unlimited',
+      name: '不限时机场',
+      prefix: '[UNL] ',
+      auto_exclude_expired: true,
+      userinfo: { upload: 50, download: 50, total: 5000, expire: 0 },
+      cached_nodes: [{ name: 'UNL 1', type: 'trojan', server: 'unl.example', port: 443, password: 'p' }],
+    });
+
+    const composed = composeProfile(makeProfile({ include_custom_nodes: false, include_chains: false }), ctx);
+    const names = composed.activeNodes.map((n) => n.proxy.name);
+    assert.ok(names.some((n) => n.startsWith('[A] ')));
+    assert.ok(names.includes('[UNL] UNL 1'));
+    assert.ok(!names.some((n) => n.startsWith('[EXP] ')));
+    assert.ok(!names.some((n) => n.startsWith('[ZERO] ')));
+    // Aggregated userinfo should exclude expired/exhausted airports
+    assert.equal(composed.userinfo?.expire, futureSec);
+    assert.equal(composed.userinfo?.total, 15000);
+    assert.equal(composed.nextExpireAt, futureSec * 1000);
+
+    // Turning off auto_exclude_expired retains the expired airport
+    ctx.subscriptions[1].auto_exclude_expired = false;
+    const composed2 = composeProfile(makeProfile({ include_custom_nodes: false, include_chains: false }), ctx);
+    assert.ok(composed2.activeNodes.some((n) => n.proxy.name === '[EXP] EXPIRED 1'));
   });
 });

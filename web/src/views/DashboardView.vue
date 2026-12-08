@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { inject, onMounted, ref } from 'vue';
 import { AlertTriangle, RefreshCw } from 'lucide-vue-next';
-import { api, formatBytes, formatExpire, formatTime } from '../api';
+import { api, formatBytes, formatExpire, formatTime, getSubExpiryBadge } from '../api';
 import Badge from '../components/Badge.vue';
 import type { AuditLogItem, SubscriptionUserinfo } from '../types';
 
@@ -31,6 +31,7 @@ interface DashboardData {
     enabled: boolean;
     raw_node_count: number;
     filtered_node_count: number;
+    auto_exclude_expired?: boolean;
     userinfo: SubscriptionUserinfo;
     last_sync_at: number | null;
     last_status: 'never' | 'ok' | 'error';
@@ -189,6 +190,12 @@ onMounted(load);
               <Badge v-else-if="sub.last_status === 'ok'" tone="green">正常</Badge>
               <Badge v-else-if="sub.last_status === 'error'" tone="red">拉取异常（使用缓存）</Badge>
               <Badge v-else tone="amber">未同步</Badge>
+              <Badge
+                v-if="sub.enabled && getSubExpiryBadge(sub.userinfo, sub.auto_exclude_expired)"
+                :tone="getSubExpiryBadge(sub.userinfo, sub.auto_exclude_expired)!.tone"
+              >
+                {{ getSubExpiryBadge(sub.userinfo, sub.auto_exclude_expired)!.label }}
+              </Badge>
             </div>
             <div class="text-xs text-slate-500">
               节点 {{ sub.filtered_node_count }} / {{ sub.raw_node_count }} · 更新于 {{ formatTime(sub.last_sync_at) }}

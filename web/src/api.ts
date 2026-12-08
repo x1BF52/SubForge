@@ -66,6 +66,28 @@ export function formatExpire(expireSec?: number): string {
   return `${dateStr} (剩 ${days} 天)`;
 }
 
+export function getSubExpiryBadge(
+  userinfo?: { upload?: number; download?: number; total?: number; expire?: number },
+  autoExclude = true,
+): { label: string; tone: 'red' | 'amber' } | null {
+  if (!userinfo) return null;
+  if (userinfo.expire && userinfo.expire > 0 && userinfo.expire * 1000 <= Date.now()) {
+    return autoExclude
+      ? { label: '已到期 · 已自动剔除', tone: 'red' }
+      : { label: '已到期', tone: 'amber' };
+  }
+  if (
+    userinfo.total &&
+    userinfo.total > 0 &&
+    (userinfo.upload || 0) + (userinfo.download || 0) >= userinfo.total
+  ) {
+    return autoExclude
+      ? { label: '流量耗尽 · 已自动剔除', tone: 'red' }
+      : { label: '流量耗尽', tone: 'amber' };
+  }
+  return null;
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (navigator.clipboard && window.isSecureContext) {
     try {

@@ -255,17 +255,61 @@ function breakAllReferenceCycles(
   }
 }
 
+export function getSubscriptionUnavailableReason(
+  sub: SubscriptionRecord,
+  nowMs = Date.now(),
+): 'expired' | 'exhausted' | null {
+  if (sub.auto_exclude_expired === false) return null;
+  const ui = sub.userinfo;
+  if (!ui) return null;
+  if (ui.expire && ui.expire > 0 && ui.expire * 1000 <= nowMs) {
+    return 'expired';
+  }
+  if (ui.total && ui.total > 0 && (ui.upload || 0) + (ui.download || 0) >= ui.total) {
+    return 'exhausted';
+  }
+  return null;
+}
+
 export function composeProfile(
   profile: ProfileRecord,
   data: ComposeContextData = loadComposeContextData(),
 ): ComposedResult {
   const issues: ValidationIssue[] = [];
+  const nowMs = Date.now();
 
-  // 1. Select enabled subscriptions for this profile
+  // 1. Select enabled & non-expired subscriptions for this profile
   const selectedSubIds = new Set(profile.source_ids);
-  const activeSubs = data.subscriptions.filter(
+  const candidateSubs = data.subscriptions.filter(
     (s) => s.enabled && (selectedSubIds.size === 0 || selectedSubIds.has(s.id)),
   );
+  const activeSubs: SubscriptionRecord[] = [];
+  let nextExpireAt: number | null = null;
+
+  for (const sub of candidateSubs) {
+    const reason = getSubscriptionUnavailableReason(sub, nowMs);
+    if (reason === 'expired') {
+      issues.push({
+        level: 'warning',
+        message: `机场「${sub.name}」已到期，已自动剔除其节点与流量统计（续费同步后自动恢复）`,
+      });
+      continue;
+    }
+    if (reason === 'exhausted') {
+      issues.push({
+        level: 'warning',
+        message: `机场「${sub.name}」流量已耗尽，已自动剔除其节点与流量统计（重置/续费同步后自动恢复）`,
+      });
+      continue;
+    }
+    activeSubs.push(sub);
+    if (sub.auto_exclude_expired !== false && sub.userinfo?.expire && sub.userinfo.expire > 0) {
+      const expMs = sub.userinfo.expire * 1000;
+      if (expMs > nowMs && (nextExpireAt === null || expMs < nextExpireAt)) {
+        nextExpireAt = expMs;
+      }
+    }
+  }
 
   const landingLookup = new Map<string, ProxyNode>();
   const collected: ResolvedNode[] = [];
@@ -885,6 +929,7 @@ export function composeProfile(
     finalRules,
     ruleCount: finalRules.length,
     userinfo,
+    nextExpireAt,
     issues,
   };
 }

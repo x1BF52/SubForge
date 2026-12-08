@@ -26,6 +26,7 @@ export interface SubscriptionItem {
   auto_group: boolean;
   auto_group_type: 'select' | 'url-test' | 'fallback' | 'load-balance';
   auto_group_name: string;
+  auto_exclude_expired?: boolean;
   raw_node_count: number;
   filtered_node_count?: number;
   userinfo: SubscriptionUserinfo;

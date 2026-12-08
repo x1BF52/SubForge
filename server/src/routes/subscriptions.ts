@@ -69,9 +69,9 @@ subscriptionRoutes.post('/', async (c) => {
       INSERT INTO subscriptions (
         id, name, url, enabled, user_agent, fetch_proxy, prefix,
         include_regex, exclude_regex, rename_rules, udp_override, skip_cert_override,
-        auto_group, auto_group_type, auto_group_name,
+        auto_group, auto_group_type, auto_group_name, auto_exclude_expired,
         sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       id,
@@ -89,6 +89,7 @@ subscriptionRoutes.post('/', async (c) => {
       body.auto_group === false ? 0 : 1,
       autoGroupType,
       String(body.auto_group_name || '').trim(),
+      body.auto_exclude_expired === false ? 0 : 1,
       maxOrderRow.m + 1,
       now,
       now,
@@ -151,7 +152,7 @@ subscriptionRoutes.put('/:id', async (c) => {
       SET name = ?, url = ?, enabled = ?, user_agent = ?, fetch_proxy = ?, prefix = ?,
           include_regex = ?, exclude_regex = ?, rename_rules = ?,
           udp_override = ?, skip_cert_override = ?,
-          auto_group = ?, auto_group_type = ?, auto_group_name = ?,
+          auto_group = ?, auto_group_type = ?, auto_group_name = ?, auto_exclude_expired = ?,
           updated_at = ?
       WHERE id = ?
     `)
@@ -176,6 +177,13 @@ subscriptionRoutes.put('/:id', async (c) => {
       body.auto_group_name !== undefined
         ? String(body.auto_group_name).trim()
         : existing.auto_group_name,
+      body.auto_exclude_expired !== undefined
+        ? body.auto_exclude_expired
+          ? 1
+          : 0
+        : existing.auto_exclude_expired
+          ? 1
+          : 0,
       Date.now(),
       id,
     );

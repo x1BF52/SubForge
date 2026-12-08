@@ -36,6 +36,7 @@ systemRoutes.get('/dashboard', (c) => {
       enabled: s.enabled,
       raw_node_count: s.raw_node_count,
       filtered_node_count: filteredCount,
+      auto_exclude_expired: s.auto_exclude_expired,
       userinfo: s.userinfo,
       last_sync_at: s.last_sync_at,
       last_status: s.last_status,
