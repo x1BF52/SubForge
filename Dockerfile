@@ -18,7 +18,8 @@ COPY web ./web
 
 RUN npm --prefix server run build && \
     npm --prefix web run build && \
-    npm --prefix server prune --omit=dev
+    npm --prefix server prune --omit=dev && \
+    find server/node_modules -type f \( -name '*.md' -o -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name 'LICENSE*' \) -delete
 
 # Stage 2: Minimal non-root runtime image
 FROM ${NODE_IMAGE} AS runtime

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, provide, ref } from 'vue';
+import { defineAsyncComponent, onMounted, onUnmounted, provide, ref } from 'vue';
 import {
   FileCode2,
   GitFork,
@@ -15,13 +15,14 @@ import {
 } from 'lucide-vue-next';
 import { api, setUnauthorizedHandler } from './api';
 import LoginView from './components/LoginView.vue';
-import DashboardView from './views/DashboardView.vue';
-import SubscriptionsView from './views/SubscriptionsView.vue';
-import NodesChainsView from './views/NodesChainsView.vue';
-import RulesView from './views/RulesView.vue';
-import GroupsTemplateView from './views/GroupsTemplateView.vue';
-import ProfilesView from './views/ProfilesView.vue';
-import SettingsView from './views/SettingsView.vue';
+
+const DashboardView = defineAsyncComponent(() => import('./views/DashboardView.vue'));
+const SubscriptionsView = defineAsyncComponent(() => import('./views/SubscriptionsView.vue'));
+const NodesChainsView = defineAsyncComponent(() => import('./views/NodesChainsView.vue'));
+const RulesView = defineAsyncComponent(() => import('./views/RulesView.vue'));
+const GroupsTemplateView = defineAsyncComponent(() => import('./views/GroupsTemplateView.vue'));
+const ProfilesView = defineAsyncComponent(() => import('./views/ProfilesView.vue'));
+const SettingsView = defineAsyncComponent(() => import('./views/SettingsView.vue'));
 
 type NavKey = 'dashboard' | 'subscriptions' | 'nodes' | 'rules' | 'groups' | 'profiles' | 'settings';
 

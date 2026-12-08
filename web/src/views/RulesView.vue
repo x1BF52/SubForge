@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, inject, onMounted, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowDown,
@@ -26,10 +26,12 @@ import type {
   ProfileItem,
   ProxyGroupItem,
   RulePipelineStage,
-  RulesetCatalogItem,
   RulesetItem,
   RuleSimulationResult,
 } from '../types';
+
+const RuleCatalogModal = defineAsyncComponent(() => import('../components/RuleCatalogModal.vue'));
+const IniImportModal = defineAsyncComponent(() => import('../components/IniImportModal.vue'));
 
 const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => void>('notify')!;
 
@@ -62,21 +64,6 @@ const quickTestSamples = [
 
 // Preset Catalog Modal
 const catalogOpen = ref(false);
-const catalogItems = ref<RulesetCatalogItem[]>([]);
-const catalogCategory = ref('全部');
-const catalogAddingKey = ref<string | null>(null);
-const catalogTargets = ref<Record<string, string>>({});
-
-const catalogCategories = computed(() => {
-  const cats = new Set<string>(['全部']);
-  for (const item of catalogItems.value) cats.add(item.category);
-  return Array.from(cats);
-});
-
-const filteredCatalog = computed(() => {
-  if (catalogCategory.value === '全部') return catalogItems.value;
-  return catalogItems.value.filter((i) => i.category === catalogCategory.value);
-});
 
 const targetOptions = computed(() => [
   'DIRECT',
@@ -165,12 +152,6 @@ const ruleFileInput = ref<HTMLInputElement | null>(null);
 
 // Subconverter .ini import modal
 const iniOpen = ref(false);
-const iniText = ref('');
-const iniReplaceGroups = ref(true);
-const iniReplaceRules = ref(true);
-const iniSyncNow = ref(true);
-const iniImporting = ref(false);
-const iniFileInput = ref<HTMLInputElement | null>(null);
 
 const ruleTypes = [
   'DOMAIN-SUFFIX',
@@ -290,110 +271,9 @@ async function movePipelineStage(idx: number, delta: number) {
   }
 }
 
-function handleIniFileUpload(e: Event) {
-  const input = e.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file) return;
-  file.text().then((txt) => {
-    iniText.value = txt;
-    notify(`已读取模板文件「${file.name}」`);
-  });
-  input.value = '';
-}
-
-async function submitIniImport() {
-  if (!iniText.value.trim()) {
-    notify('请粘贴或选择 .ini 文件', 'error');
-    return;
-  }
-  if (
-    (iniReplaceGroups.value || iniReplaceRules.value) &&
-    !confirm('导入将覆盖已勾选替换的策略组/规则集与自定义规则，确定继续？')
-  ) {
-    return;
-  }
-  iniImporting.value = true;
-  try {
-    const res = await api<{
-      importedGroups: number;
-      importedCustomRules: number;
-      importedRulesets: number;
-      finalTarget: string | null;
-      warnings: string[];
-      sync: { ok: number; total: number; failed: string[] } | null;
-    }>('/api/rulesets/import-ini', {
-      method: 'POST',
-      body: {
-        content: iniText.value,
-        replaceGroups: iniReplaceGroups.value,
-        replaceRules: iniReplaceRules.value,
-        syncNow: iniSyncNow.value,
-      },
-    });
-    const syncMsg = res.sync ? `，远程规则集同步 ${res.sync.ok}/${res.sync.total} 成功` : '';
-    notify(
-      `导入完成：${res.importedGroups} 个策略组、${res.importedCustomRules} 条内联规则、${res.importedRulesets} 个远程规则集${syncMsg}`,
-    );
-    iniOpen.value = false;
-    iniText.value = '';
-    simResult.value = null;
-    await load();
-  } catch (err) {
-    notify(err instanceof Error ? err.message : '导入 .ini 失败', 'error');
-  } finally {
-    iniImporting.value = false;
-  }
-}
-
-// --- Preset Catalog ---
-
-async function openCatalog() {
-  catalogOpen.value = true;
-  try {
-    const res = await api<{ items: RulesetCatalogItem[] }>('/api/rulesets/catalog');
-    catalogItems.value = res.items;
-    const targets: Record<string, string> = {};
-    for (const item of res.items) {
-      targets[item.key] = item.defaultTarget;
-    }
-    catalogTargets.value = targets;
-  } catch (err) {
-    notify(err instanceof Error ? err.message : '加载精选目录失败', 'error');
-  }
-}
-
-async function addFromCatalog(item: RulesetCatalogItem) {
-  catalogAddingKey.value = item.key;
-  try {
-    const target = catalogTargets.value[item.key] || item.defaultTarget;
-    const res = await api<{ sync?: { ok: boolean; ruleCount: number; error?: string } }>(
-      '/api/rulesets',
-      {
-        method: 'POST',
-        body: {
-          name: item.name,
-          url: item.url,
-          target,
-          format: item.format,
-          enabled: true,
-          use_mirror: true,
-          no_resolve: item.noResolve,
-          syncNow: true,
-        },
-      },
-    );
-    item.alreadyAdded = true;
-    if (res.sync?.ok) {
-      notify(`已添加「${item.name}」并同步 ${res.sync.ruleCount} 条规则`);
-    } else {
-      notify(`已添加「${item.name}」（同步提示：${res.sync?.error || '请稍后重试'}）`, 'info');
-    }
-    await load();
-  } catch (err) {
-    notify(err instanceof Error ? err.message : '添加失败', 'error');
-  } finally {
-    catalogAddingKey.value = null;
-  }
+async function onIniImported() {
+  simResult.value = null;
+  await load();
 }
 
 // --- Remote Rulesets CRUD ---
@@ -717,7 +597,7 @@ onMounted(load);
           </button>
         </template>
         <template v-else-if="activeTab === 'rulesets'">
-          <button type="button" class="btn btn-secondary btn-sm" @click="openCatalog">
+          <button type="button" class="btn btn-secondary btn-sm" @click="catalogOpen = true">
             <Sparkles class="h-3.5 w-3.5" />
             精选规则集库（去广告/AI/流媒体）
           </button>
@@ -1289,60 +1169,7 @@ onMounted(load);
     </div>
 
     <!-- Preset Ruleset Catalog Modal -->
-    <Modal :open="catalogOpen" title="精选规则集库（一键添加）" max-width="max-w-3xl" @close="catalogOpen = false">
-      <div class="space-y-4">
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            v-for="cat in catalogCategories"
-            :key="cat"
-            type="button"
-            class="rounded-md border px-2.5 py-1 text-xs cursor-pointer transition"
-            :class="
-              catalogCategory === cat
-                ? 'border-blue-500 bg-blue-50 text-blue-700 font-medium'
-                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-            "
-            @click="catalogCategory = cat"
-          >
-            {{ cat }}
-          </button>
-        </div>
-
-        <div class="max-h-[55vh] overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
-          <div
-            v-for="item in filteredCatalog"
-            :key="item.key"
-            class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-3 hover:bg-slate-50/70"
-          >
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="text-xs font-semibold text-slate-800">{{ item.name }}</span>
-                <Badge tone="neutral">{{ item.category }}</Badge>
-              </div>
-              <div class="text-[11px] text-slate-500">{{ item.description }}</div>
-            </div>
-            <div class="flex items-center gap-2 w-full sm:w-auto sm:shrink-0">
-              <input
-                v-model="catalogTargets[item.key]"
-                list="rule-target-options"
-                type="text"
-                class="input flex-1 sm:w-32 sm:flex-none py-1 text-xs"
-                :disabled="item.alreadyAdded"
-              />
-              <button
-                type="button"
-                class="btn btn-sm shrink-0"
-                :class="item.alreadyAdded ? 'btn-secondary' : 'btn-primary'"
-                :disabled="item.alreadyAdded || catalogAddingKey === item.key"
-                @click="addFromCatalog(item)"
-              >
-                {{ item.alreadyAdded ? '已添加' : catalogAddingKey === item.key ? '同步中...' : '一键添加' }}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </Modal>
+    <RuleCatalogModal v-if="catalogOpen" :open="catalogOpen" @close="catalogOpen = false" @added="load" />
 
     <!-- Ruleset Modal -->
     <Modal :open="rsModalOpen" :title="editingRsId ? '编辑规则集' : '添加远程规则集'" @close="rsModalOpen = false">
@@ -1512,54 +1339,7 @@ onMounted(load);
     </Modal>
 
     <!-- Subconverter .ini Template Import Modal -->
-    <Modal :open="iniOpen" title="一键导入 subconverter .ini 模板" max-width="max-w-2xl" @close="iniOpen = false">
-      <div class="space-y-3.5">
-        <p class="text-xs text-slate-500">
-          自动解析 <code class="bg-slate-100 px-1 rounded">custom_proxy_group=</code> 与 <code class="bg-slate-100 px-1 rounded">ruleset=</code>，严格保留单条规则与远程规则集的交错顺序，自动将 jsDelivr 与 <code class="bg-slate-100 px-1 rounded">.mrs</code> 转为同目录 <code class="bg-slate-100 px-1 rounded">.yaml</code> 文本源以便全量内联。
-        </p>
-
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-4 text-xs text-slate-700">
-            <label class="flex items-center gap-1.5 cursor-pointer">
-              <input v-model="iniReplaceGroups" type="checkbox" class="rounded border-slate-300" />
-              替换现有策略组
-            </label>
-            <label class="flex items-center gap-1.5 cursor-pointer">
-              <input v-model="iniReplaceRules" type="checkbox" class="rounded border-slate-300" />
-              替换现有规则与规则集
-            </label>
-            <label class="flex items-center gap-1.5 cursor-pointer">
-              <input v-model="iniSyncNow" type="checkbox" class="rounded border-slate-300" />
-              导入后立即拉取全部远程规则集
-            </label>
-          </div>
-          <button type="button" class="btn btn-secondary btn-sm" @click="iniFileInput?.click()">
-            <Upload class="h-3.5 w-3.5" />
-            选择 .ini 文件
-          </button>
-          <input
-            ref="iniFileInput"
-            type="file"
-            accept=".ini,.txt,text/plain"
-            class="hidden"
-            @change="handleIniFileUpload"
-          />
-        </div>
-
-        <textarea
-          v-model="iniText"
-          rows="11"
-          class="input font-mono text-xs"
-          placeholder="[custom]&#10;ruleset=全球直连,[]GEOSITE,private&#10;ruleset=全球直连,clash-domain:https://...&#10;...&#10;custom_proxy_group=手动选择`select`[]自动选择`.*"
-        />
-      </div>
-      <template #footer>
-        <button type="button" class="btn btn-secondary" @click="iniOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" :disabled="iniImporting" @click="submitIniImport">
-          {{ iniImporting ? '正在导入并同步...' : '一键导入模板' }}
-        </button>
-      </template>
-    </Modal>
+    <IniImportModal v-if="iniOpen" :open="iniOpen" @close="iniOpen = false" @imported="onIniImported" />
 
     <datalist id="rule-target-options">
       <option v-for="t in targetOptions" :key="t" :value="t" />

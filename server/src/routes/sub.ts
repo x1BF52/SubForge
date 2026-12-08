@@ -10,8 +10,7 @@ import {
   listProfileTokens,
   recordProfileTokenHit,
 } from '../db/index.js';
-import { formatUserinfoHeader } from '../parsers/subscription.js';
-import { getOrBuildProfileCache } from '../services/cache.js';
+import { decodeCachedPayload, getOrBuildProfileCache } from '../services/cache.js';
 import { composeProfile } from '../services/composer.js';
 import type { ProfileRecord, ProfileTokenRecord } from '../types.js';
 
@@ -165,15 +164,15 @@ function serveProfile(
   }
 
   const cached = getOrBuildProfileCache(profile.id, () => composeProfile(profile));
-  const composed = cached.composed;
-  const etag = format === 'base64' ? cached.etagBase64 : cached.etagMihomo;
+  const cachedPayload = format === 'base64' ? cached.base64 : cached.mihomo;
+  const etag = cachedPayload.etag;
 
   const ext = format === 'base64' ? 'txt' : 'yaml';
   const asciiSlug = profile.slug.replace(/[^a-zA-Z0-9._-]/g, '_') || 'subforge';
   const displayName = sanitizeDisplayName(profile.name, asciiSlug);
   const profileTitleHeader = `base64:${Buffer.from(displayName, 'utf8').toString('base64')}`;
   const updateIntervalHeader = String(profile.update_interval || 24);
-  const userinfoHeader = composed.userinfo ? formatUserinfoHeader(composed.userinfo) : '';
+  const userinfoHeader = cached.userinfoHeader;
 
   const ifNoneMatch = (c.req.header('if-none-match') || '').trim();
   if (ifNoneMatch && ifNoneMatch === etag) {
@@ -184,8 +183,8 @@ function serveProfile(
       status: 304,
       ip,
       ua,
-      node_count: composed.activeNodes.length,
-      rule_count: format === 'base64' ? 0 : composed.ruleCount,
+      node_count: cached.nodeCount,
+      rule_count: format === 'base64' ? 0 : cached.ruleCount,
       duration_ms: Date.now() - start,
       message: `${tokenTag}Not Modified (ETag cache hit)`,
     });
@@ -204,7 +203,6 @@ function serveProfile(
     });
   }
 
-  const bodyStr = format === 'base64' ? composed.base64 : composed.yaml;
   const contentType =
     format === 'base64' ? 'text/plain; charset=utf-8' : 'text/yaml; charset=utf-8';
   const encodedDisplayFilename = encodeRfc5987(`${displayName}.${ext}`);
@@ -223,12 +221,13 @@ function serveProfile(
   }
 
   const acceptEncoding = c.req.header('accept-encoding') || '';
-  const preCompressed = format === 'base64' ? cached.gzipBase64 : cached.gzipMihomo;
-  let payload: string | Uint8Array = bodyStr;
-  if (acceptEncoding.includes('gzip') && preCompressed) {
-    payload = preCompressed;
+  let payload: Uint8Array;
+  if (acceptEncoding.includes('gzip') && cachedPayload.gzip) {
+    payload = cachedPayload.gzip;
     headers['Content-Encoding'] = 'gzip';
     headers['Vary'] = 'Accept-Encoding';
+  } else {
+    payload = decodeCachedPayload(cachedPayload);
   }
 
   insertAuditLog({
@@ -238,10 +237,10 @@ function serveProfile(
     status: 200,
     ip,
     ua,
-    node_count: composed.activeNodes.length,
-    rule_count: format === 'base64' ? 0 : composed.ruleCount,
+    node_count: cached.nodeCount,
+    rule_count: format === 'base64' ? 0 : cached.ruleCount,
     duration_ms: Date.now() - start,
-    message: `${tokenTag}${composed.issues.length > 0 ? `${composed.issues.length} warnings` : 'OK'}`,
+    message: `${tokenTag}${cached.issueCount > 0 ? `${cached.issueCount} warnings` : 'OK'}`,
   });
 
   return new Response(payload, { status: 200, headers });

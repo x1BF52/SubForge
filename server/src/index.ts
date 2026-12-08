@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -34,6 +35,55 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
 };
+
+const COMPRESSIBLE_EXTS = new Set(['.html', '.js', '.css', '.svg', '.json']);
+
+interface StaticCacheEntry {
+  mtimeMs: number;
+  size: number;
+  etag: string;
+  contentType: string;
+  raw: Uint8Array;
+  gzip: Uint8Array | null;
+}
+
+const staticAssetCache = new Map<string, StaticCacheEntry>();
+const MAX_STATIC_CACHE_ENTRIES = 64;
+
+function loadStaticAsset(filePath: string, ext: string): StaticCacheEntry | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+
+  const existing = staticAssetCache.get(filePath);
+  if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+    return existing;
+  }
+
+  const buf = fs.readFileSync(filePath);
+  const entry: StaticCacheEntry = {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    etag: `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`,
+    contentType: MIME_TYPES[ext] || 'application/octet-stream',
+    raw: new Uint8Array(buf),
+    gzip:
+      COMPRESSIBLE_EXTS.has(ext) && buf.length > 512
+        ? new Uint8Array(zlib.gzipSync(buf, { level: 6 }))
+        : null,
+  };
+
+  if (staticAssetCache.size >= MAX_STATIC_CACHE_ENTRIES) {
+    const oldest = staticAssetCache.keys().next().value;
+    if (oldest) staticAssetCache.delete(oldest);
+  }
+  staticAssetCache.set(filePath, entry);
+  return entry;
+}
 
 export function createApp(): Hono {
   const app = new Hono();
@@ -132,8 +182,11 @@ export function createApp(): Hono {
     }
 
     const ext = path.extname(realFilePath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    const data = fs.readFileSync(realFilePath);
+    const asset = loadStaticAsset(realFilePath, ext);
+    if (!asset) {
+      return c.text('Not Found', 404);
+    }
+
     const isHashedAsset = realRel.startsWith(`assets${path.sep}`);
     const cacheControl =
       ext === '.html'
@@ -142,13 +195,30 @@ export function createApp(): Hono {
           ? 'public, max-age=31536000, immutable'
           : 'public, max-age=3600';
 
-    return new Response(data, {
-      status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Cache-Control': cacheControl,
-      },
-    });
+    const ifNoneMatch = (c.req.header('if-none-match') || '').trim();
+    if (ifNoneMatch && ifNoneMatch === asset.etag) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: asset.etag,
+          'Cache-Control': cacheControl,
+        },
+      });
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': asset.contentType,
+      'Cache-Control': cacheControl,
+      ETag: asset.etag,
+    };
+    const acceptEncoding = c.req.header('accept-encoding') || '';
+    const body = acceptEncoding.includes('gzip') && asset.gzip ? asset.gzip : asset.raw;
+    if (body === asset.gzip) {
+      headers['Content-Encoding'] = 'gzip';
+      headers['Vary'] = 'Accept-Encoding';
+    }
+
+    return new Response(body, { status: 200, headers });
   });
 
   app.onError((err, c) => {
@@ -187,6 +257,22 @@ if (isMain) {
     return { cert, key };
   };
 
+  const onListening = (info: { address: string; port: number }) => {
+    const scheme = useTls ? 'https' : 'http';
+    console.log(
+      `SubForge listening on ${scheme}://${info.address}:${info.port}${useTls ? ' (native TLS)' : ''}`,
+    );
+    if (config.disableAuth) {
+      console.log('Auth mode: DISABLED (DISABLE_AUTH=true)');
+    } else if (!isPasswordConfigured()) {
+      const token = ensureSetupToken();
+      console.log('============================================================');
+      console.log(`First-time setup token: ${token}`);
+      console.log('Enter this token in the web UI to set your admin password.');
+      console.log('============================================================');
+    }
+  };
+
   const server = useTls
     ? serve(
         {
@@ -196,18 +282,7 @@ if (isMain) {
           createServer: https.createServer,
           serverOptions: loadTlsPair(),
         },
-        (info) => {
-          console.log(`SubForge listening on https://${info.address}:${info.port} (native TLS)`);
-          if (config.disableAuth) {
-            console.log('Auth mode: DISABLED (DISABLE_AUTH=true)');
-          } else if (!isPasswordConfigured()) {
-            const token = ensureSetupToken();
-            console.log('============================================================');
-            console.log(`First-time setup token: ${token}`);
-            console.log('Enter this token in the web UI to set your admin password.');
-            console.log('============================================================');
-          }
-        },
+        onListening,
       )
     : serve(
         {
@@ -215,18 +290,7 @@ if (isMain) {
           port: config.port,
           hostname: config.host,
         },
-        (info) => {
-          console.log(`SubForge listening on http://${info.address}:${info.port}`);
-          if (config.disableAuth) {
-            console.log('Auth mode: DISABLED (DISABLE_AUTH=true)');
-          } else if (!isPasswordConfigured()) {
-            const token = ensureSetupToken();
-            console.log('============================================================');
-            console.log(`First-time setup token: ${token}`);
-            console.log('Enter this token in the web UI to set your admin password.');
-            console.log('============================================================');
-          }
-        },
+        onListening,
       );
 
   // Hot-reload TLS certificates on SIGHUP or periodic mtime change (e.g. acme.sh renewal)

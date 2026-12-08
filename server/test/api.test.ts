@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { before, describe, it } from 'node:test';
+import zlib from 'node:zlib';
 import { ensureSetupToken } from '../src/auth/auth.js';
 import { initDatabase } from '../src/db/index.js';
 import { createApp } from '../src/index.js';
@@ -84,6 +85,14 @@ describe('Auth & API Integration', () => {
     assert.ok(yamlText.includes('US-Direct'));
     assert.ok(yamlText.includes('proxy-groups:'));
     assert.ok(yamlText.includes('MATCH,'));
+
+    res = await app.request(`/sub/${main.token}/${main.slug}.yaml`, {
+      headers: { 'Accept-Encoding': 'gzip' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-encoding'), 'gzip');
+    const gunzipped = zlib.gunzipSync(Buffer.from(await res.arrayBuffer())).toString('utf8');
+    assert.equal(gunzipped, yamlText);
 
     res = await app.request(`/sub/${main.token}/${main.slug}.yaml`, {
       headers: { 'If-None-Match': etag },

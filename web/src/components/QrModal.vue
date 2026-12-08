@@ -36,9 +36,13 @@ async function renderQr() {
   }
 }
 
-watch([() => props.open, activeTab, () => props.mihomoUrl, () => props.base64Url], () => {
-  if (props.open) renderQr();
-});
+watch(
+  [() => props.open, activeTab, () => props.mihomoUrl, () => props.base64Url],
+  () => {
+    if (props.open) renderQr();
+  },
+  { immediate: true },
+);
 
 async function handleCopy() {
   const url = activeTab.value === 'mihomo' ? props.mihomoUrl : props.base64Url;
