@@ -114,7 +114,7 @@ onMounted(load);
 </script>
 
 <template>
-  <div class="space-y-6 max-w-3xl">
+  <div class="space-y-5">
     <div>
       <h2 class="text-lg font-semibold text-slate-900">系统设置</h2>
       <p class="text-xs text-slate-500">配置网络加速、定时刷新周期、管理员密码和数据备份迁移。</p>
