@@ -67,11 +67,19 @@ describe('Auth & API Integration', () => {
     res = await app.request(`/sub/wrong-token/${main.slug}.yaml`);
     assert.equal(res.status, 404);
 
-    // 7. Valid token returns Mihomo YAML with ETag, and If-None-Match returns 304
+    // 7. Valid token returns Mihomo YAML with ETag, UTF-8 display name headers, and If-None-Match returns 304
     res = await app.request(`/sub/${main.token}/${main.slug}.yaml`);
     assert.equal(res.status, 200);
     const etag = res.headers.get('etag');
     assert.ok(etag);
+    const cd = res.headers.get('content-disposition') || '';
+    assert.ok(cd.includes(`filename="${main.slug}.yaml"`));
+    assert.ok(cd.includes(`filename*=UTF-8''${encodeURIComponent('主力配置.yaml')}`));
+    assert.equal(
+      res.headers.get('profile-title'),
+      `base64:${Buffer.from('主力配置', 'utf8').toString('base64')}`,
+    );
+    assert.equal(res.headers.get('profile-update-interval'), '24');
     const yamlText = await res.text();
     assert.ok(yamlText.includes('US-Direct'));
     assert.ok(yamlText.includes('proxy-groups:'));
@@ -81,10 +89,18 @@ describe('Auth & API Integration', () => {
       headers: { 'If-None-Match': etag },
     });
     assert.equal(res.status, 304);
+    assert.equal(
+      res.headers.get('profile-title'),
+      `base64:${Buffer.from('主力配置', 'utf8').toString('base64')}`,
+    );
 
-    // 8. Base64 format endpoint returns decodable URI list
+    // 8. Base64 format endpoint returns decodable URI list with profile-title header
     res = await app.request(`/sub/${main.token}/${main.slug}.txt`);
     assert.equal(res.status, 200);
+    assert.equal(
+      res.headers.get('profile-title'),
+      `base64:${Buffer.from('主力配置', 'utf8').toString('base64')}`,
+    );
     const decoded = Buffer.from(await res.text(), 'base64').toString('utf8');
     assert.ok(decoded.includes('trojan://pass123@us.example.com:443'));
 

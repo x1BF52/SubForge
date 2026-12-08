@@ -56,6 +56,21 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function encodeRfc5987(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function sanitizeDisplayName(name: string, fallback: string): string {
+  const cleaned = name
+    .replace(/[\r\n\0"\\/<>:*?|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
 interface ResolvedTokenTarget {
   profile: ProfileRecord | null;
   managedToken: ProfileTokenRecord | null;
@@ -153,6 +168,13 @@ function serveProfile(
   const composed = cached.composed;
   const etag = format === 'base64' ? cached.etagBase64 : cached.etagMihomo;
 
+  const ext = format === 'base64' ? 'txt' : 'yaml';
+  const asciiSlug = profile.slug.replace(/[^a-zA-Z0-9._-]/g, '_') || 'subforge';
+  const displayName = sanitizeDisplayName(profile.name, asciiSlug);
+  const profileTitleHeader = `base64:${Buffer.from(displayName, 'utf8').toString('base64')}`;
+  const updateIntervalHeader = String(profile.update_interval || 24);
+  const userinfoHeader = composed.userinfo ? formatUserinfoHeader(composed.userinfo) : '';
+
   const ifNoneMatch = (c.req.header('if-none-match') || '').trim();
   if (ifNoneMatch && ifNoneMatch === etag) {
     insertAuditLog({
@@ -167,34 +189,37 @@ function serveProfile(
       duration_ms: Date.now() - start,
       message: `${tokenTag}Not Modified (ETag cache hit)`,
     });
+    const notModifiedHeaders: Record<string, string> = {
+      ETag: etag,
+      'Cache-Control': 'no-cache',
+      'Profile-Update-Interval': updateIntervalHeader,
+      'profile-title': profileTitleHeader,
+    };
+    if (userinfoHeader) {
+      notModifiedHeaders['Subscription-Userinfo'] = userinfoHeader;
+    }
     return new Response(null, {
       status: 304,
-      headers: {
-        ETag: etag,
-        'Cache-Control': 'no-cache',
-      },
+      headers: notModifiedHeaders,
     });
   }
 
   const bodyStr = format === 'base64' ? composed.base64 : composed.yaml;
   const contentType =
     format === 'base64' ? 'text/plain; charset=utf-8' : 'text/yaml; charset=utf-8';
-  const ext = format === 'base64' ? 'txt' : 'yaml';
-  const safeFilename = encodeURIComponent(`${profile.slug}.${ext}`);
+  const encodedDisplayFilename = encodeRfc5987(`${displayName}.${ext}`);
 
   const headers: Record<string, string> = {
     'Content-Type': contentType,
-    'Content-Disposition': `attachment; filename="${profile.slug}.${ext}"; filename*=UTF-8''${safeFilename}`,
-    'Profile-Update-Interval': String(profile.update_interval || 24),
+    'Content-Disposition': `attachment; filename="${asciiSlug}.${ext}"; filename*=UTF-8''${encodedDisplayFilename}`,
+    'Profile-Update-Interval': updateIntervalHeader,
+    'profile-title': profileTitleHeader,
     ETag: etag,
     'Cache-Control': 'no-cache',
   };
 
-  if (composed.userinfo) {
-    const uiHeader = formatUserinfoHeader(composed.userinfo);
-    if (uiHeader) {
-      headers['Subscription-Userinfo'] = uiHeader;
-    }
+  if (userinfoHeader) {
+    headers['Subscription-Userinfo'] = userinfoHeader;
   }
 
   const acceptEncoding = c.req.header('accept-encoding') || '';
