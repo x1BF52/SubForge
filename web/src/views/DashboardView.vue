@@ -171,7 +171,7 @@ onMounted(load);
 
     <!-- Airport Traffic & Status -->
     <div v-if="data" class="card">
-      <div class="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+      <div class="flex items-center justify-between border-b border-slate-200 px-4 sm:px-5 py-3.5">
         <h3 class="text-sm font-semibold text-slate-800">机场状态与流量</h3>
         <button type="button" class="text-xs text-blue-600 hover:underline cursor-pointer" @click="emit('navigate', 'subscriptions')">
           管理机场
@@ -181,10 +181,10 @@ onMounted(load);
         尚未添加机场订阅，前往「机场订阅」添加你的第一个上游订阅链接。
       </div>
       <div v-else class="divide-y divide-slate-100">
-        <div v-for="sub in data.subscriptions" :key="sub.id" class="px-5 py-3.5">
+        <div v-for="sub in data.subscriptions" :key="sub.id" class="px-4 sm:px-5 py-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2">
-              <span class="font-medium text-sm text-slate-800">{{ sub.name }}</span>
+            <div class="flex flex-wrap items-center gap-2 min-w-0">
+              <span class="font-medium text-sm text-slate-800 break-words">{{ sub.name }}</span>
               <Badge v-if="!sub.enabled" tone="neutral">已停用</Badge>
               <Badge v-else-if="sub.last_status === 'ok'" tone="green">正常</Badge>
               <Badge v-else-if="sub.last_status === 'error'" tone="red">拉取异常（使用缓存）</Badge>
@@ -195,12 +195,12 @@ onMounted(load);
             </div>
           </div>
 
-          <div v-if="sub.last_error" class="mt-1.5 text-xs text-rose-600">
+          <div v-if="sub.last_error" class="mt-1.5 text-xs text-rose-600 break-all">
             错误详情：{{ sub.last_error }}
           </div>
 
           <div v-if="sub.userinfo.total" class="mt-2.5 space-y-1">
-            <div class="flex justify-between text-xs text-slate-500">
+            <div class="flex flex-wrap justify-between gap-x-3 gap-y-0.5 text-xs text-slate-500">
               <span>
                 已用 {{ formatBytes((sub.userinfo.upload || 0) + (sub.userinfo.download || 0)) }} /
                 {{ formatBytes(sub.userinfo.total) }}

@@ -255,29 +255,23 @@ onUnmounted(() => {
 
     <!-- Main area -->
     <div class="flex min-w-0 flex-1 flex-col">
-      <header class="sticky top-0 z-30 flex h-13 items-center justify-between border-b border-slate-200 bg-white/95 backdrop-blur px-3.5 lg:hidden">
-        <div class="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            aria-label="打开导航菜单"
-            class="rounded-lg p-2 -ml-1 text-slate-600 hover:bg-slate-100 cursor-pointer"
-            @click="mobileMenuOpen = true"
-          >
-            <Menu class="h-5 w-5" />
-          </button>
-          <span class="text-sm font-semibold text-slate-900 truncate">
-            {{ navItems.find((i) => i.key === activeNav)?.label }}
-          </span>
-        </div>
-        <div class="flex items-center gap-1.5 shrink-0">
-          <div class="flex h-6 w-6 items-center justify-center rounded bg-blue-600 text-white">
+      <header class="sticky top-0 z-30 flex h-12 items-center justify-between border-b border-slate-200 bg-white/95 backdrop-blur px-3.5 lg:hidden">
+        <button
+          type="button"
+          class="flex items-center gap-2 min-w-0 cursor-pointer"
+          @click="selectNav('dashboard')"
+        >
+          <div class="flex h-6 w-6 items-center justify-center rounded-md bg-blue-600 text-white shrink-0">
             <FileCode2 class="h-3.5 w-3.5" />
           </div>
-          <span class="text-xs font-medium text-slate-500">SubForge</span>
-        </div>
+          <span class="text-sm font-semibold text-slate-900">SubForge</span>
+        </button>
+        <span class="text-xs text-slate-400 truncate max-w-[55%]">
+          {{ navItems.find((i) => i.key === activeNav)?.label }}
+        </span>
       </header>
 
-      <main class="mx-auto w-full max-w-6xl flex-1 px-3.5 py-4 sm:p-6 pb-24 lg:pb-8">
+      <main class="mx-auto w-full min-w-0 max-w-6xl flex-1 px-3.5 py-4 sm:p-6 pb-24 lg:pb-8">
         <DashboardView v-if="activeNav === 'dashboard'" @navigate="selectNav" />
         <SubscriptionsView v-else-if="activeNav === 'subscriptions'" />
         <NodesChainsView v-else-if="activeNav === 'nodes'" />

@@ -841,7 +841,7 @@ onMounted(load);
             <Badge tone="neutral">{{ simResult.queryType }}</Badge>
             <span class="text-slate-600">命中</span>
             <Badge tone="green">{{ simResult.matchedStageName }}</Badge>
-            <code class="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 border border-emerald-200">
+            <code class="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 border border-emerald-200 break-all">
               {{ simResult.matchedRule }}
             </code>
           </div>
@@ -903,7 +903,7 @@ onMounted(load);
                   >
                     {{ idx + 1 }}
                   </span>
-                  <span class="text-sm font-semibold text-slate-900">{{ stage.name }}</span>
+                  <span class="text-sm font-semibold text-slate-900 break-words">{{ stage.name }}</span>
                   <Badge :tone="stage.kind === 'custom_rules' ? 'blue' : stage.kind === 'match' ? 'neutral' : 'blue'">
                     → {{ stage.target }}
                   </Badge>

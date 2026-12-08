@@ -408,9 +408,9 @@ onMounted(load);
         </button>
       </div>
 
-      <div v-else class="grid gap-3">
-        <div v-for="ch in chains" :key="ch.id" class="card p-4 flex flex-wrap items-center justify-between gap-3">
-          <div class="space-y-1">
+      <div v-else class="space-y-3">
+        <div v-for="ch in chains" :key="ch.id" class="card p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 overflow-hidden">
+          <div class="space-y-1 min-w-0 w-full sm:flex-1">
             <div class="flex items-center gap-2">
               <span class="font-semibold text-sm text-slate-900">{{ ch.name }}</span>
               <Badge :tone="ch.enabled ? 'green' : 'neutral'">{{ ch.enabled ? '已启用' : '已停用' }}</Badge>

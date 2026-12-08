@@ -776,10 +776,10 @@ onMounted(load);
     </div>
 
     <!-- Tab 1: Profiles -->
-    <div v-if="activeTab === 'profiles'" class="grid gap-4">
-      <div v-for="p in profiles" :key="p.id" class="card p-5 space-y-3">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="space-y-1">
+    <div v-if="activeTab === 'profiles'" class="space-y-4">
+      <div v-for="p in profiles" :key="p.id" class="card p-4 sm:p-5 space-y-3 overflow-hidden">
+        <div class="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3">
+          <div class="min-w-0 w-full lg:flex-1 space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-base font-semibold text-slate-900">{{ p.name }}</span>
               <Badge tone="neutral">{{ p.slug }}.yaml</Badge>
@@ -890,19 +890,19 @@ onMounted(load);
         </div>
       </div>
 
-      <div v-else class="grid gap-3">
-        <div v-for="t in filteredTokens" :key="t.id" class="card p-4 space-y-3">
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="space-y-1.5 min-w-0 flex-1">
+      <div v-else class="space-y-3">
+        <div v-for="t in filteredTokens" :key="t.id" class="card p-4 space-y-3 overflow-hidden">
+          <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div class="space-y-1.5 min-w-0 w-full sm:flex-1">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-sm font-semibold text-slate-900">{{ t.name }}</span>
+                <span class="text-sm font-semibold text-slate-900 break-words">{{ t.name }}</span>
                 <Badge :tone="tokenStatus(t).tone">{{ tokenStatus(t).label }}</Badge>
-                <span v-if="t.note" class="text-xs text-slate-500">{{ t.note }}</span>
+                <span v-if="t.note" class="text-xs text-slate-500 break-words">{{ t.note }}</span>
               </div>
 
               <div class="flex flex-wrap items-center gap-2 text-xs">
                 <span class="text-slate-500">Token：</span>
-                <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-800">
+                <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 break-all">
                   {{ revealedTokenIds[t.id] ? t.token : maskToken(t.token) }}
                 </code>
                 <button
@@ -976,7 +976,7 @@ onMounted(load);
             <span>累计拉取：{{ t.hit_count }} 次</span>
             <span>最近拉取：{{ t.last_used_at ? formatTime(t.last_used_at) : '从未拉取' }}</span>
             <span v-if="t.last_ip" class="font-mono">最近 IP：{{ t.last_ip }}</span>
-            <span v-if="t.last_ua" class="truncate max-w-xs" :title="t.last_ua">客户端：{{ t.last_ua }}</span>
+            <span v-if="t.last_ua" class="truncate max-w-full sm:max-w-xs" :title="t.last_ua">客户端：{{ t.last_ua }}</span>
           </div>
         </div>
       </div>

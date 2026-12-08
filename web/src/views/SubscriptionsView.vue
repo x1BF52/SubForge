@@ -294,12 +294,12 @@ onMounted(load);
       </button>
     </div>
 
-    <div v-else class="grid gap-3">
-      <div v-for="item in items" :key="item.id" class="card p-4">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="font-semibold text-sm text-slate-900">{{ item.name }}</span>
+    <div v-else class="space-y-3">
+      <div v-for="item in items" :key="item.id" class="card p-4 overflow-hidden">
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+          <div class="min-w-0 w-full sm:flex-1 space-y-1.5">
+            <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <span class="font-semibold text-sm text-slate-900 break-words">{{ item.name }}</span>
               <button
                 type="button"
                 class="cursor-pointer"
@@ -316,8 +316,8 @@ onMounted(load);
                 独立选项卡: {{ item.auto_group_name || `✈️ ${item.name}` }} ({{ item.auto_group_type }})
               </Badge>
             </div>
-            <div class="truncate font-mono text-xs text-slate-400" :title="item.url">{{ item.url }}</div>
-            <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500 pt-1">
+            <div class="w-full truncate font-mono text-xs text-slate-400" :title="item.url">{{ item.url }}</div>
+            <div class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500 pt-0.5">
               <span>节点：<strong>{{ item.filtered_node_count ?? item.raw_node_count }}</strong> / 原始 {{ item.raw_node_count }}</span>
               <span v-if="item.userinfo.total">
                 流量：{{ formatBytes((item.userinfo.upload || 0) + (item.userinfo.download || 0)) }} / {{ formatBytes(item.userinfo.total) }}
@@ -325,12 +325,12 @@ onMounted(load);
               <span v-if="item.userinfo.expire">到期：{{ formatExpire(item.userinfo.expire) }}</span>
               <span>上次同步：{{ formatTime(item.last_sync_at) }}</span>
             </div>
-            <div v-if="item.last_error" class="text-xs text-rose-600 pt-0.5">
+            <div v-if="item.last_error" class="text-xs text-rose-600 pt-0.5 break-all">
               错误：{{ item.last_error }}
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-1.5 shrink-0 w-full sm:w-auto pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+          <div class="flex items-center gap-1.5 w-full sm:w-auto sm:shrink-0 pt-2.5 sm:pt-0 border-t sm:border-t-0 border-slate-100">
             <button
               type="button"
               class="btn btn-secondary btn-sm flex-1 sm:flex-none"
@@ -344,10 +344,10 @@ onMounted(load);
               <Eye class="h-3.5 w-3.5" />
               节点
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" title="编辑机场" @click="openEdit(item)">
+            <button type="button" class="btn btn-secondary btn-sm shrink-0" title="编辑机场" @click="openEdit(item)">
               <Pencil class="h-3.5 w-3.5" />
             </button>
-            <button type="button" class="btn btn-danger btn-sm" title="删除机场" @click="remove(item)">
+            <button type="button" class="btn btn-danger btn-sm shrink-0" title="删除机场" @click="remove(item)">
               <Trash2 class="h-3.5 w-3.5" />
             </button>
           </div>

@@ -14,7 +14,7 @@ const toneClasses: Record<string, string> = {
 
 <template>
   <span
-    class="inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium"
+    class="inline-flex max-w-full items-center rounded-md border px-2 py-0.5 text-xs font-medium break-words"
     :class="toneClasses[tone || 'neutral']"
   >
     <slot />
