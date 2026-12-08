@@ -796,9 +796,9 @@ onMounted(load);
             <Search class="h-4 w-4 text-blue-600" />
             规则命中模拟器（测一下域名/IP 会先命中哪一层）
           </div>
-          <div class="flex items-center gap-2 text-xs">
-            <span class="text-slate-500">测试方案：</span>
-            <select v-model="selectedProfileId" class="select py-1 text-xs">
+          <div class="flex items-center gap-2 text-xs min-w-0 max-w-full">
+            <span class="text-slate-500 shrink-0">测试方案：</span>
+            <select v-model="selectedProfileId" class="select py-1 text-xs max-w-full">
               <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }} ({{ p.slug }})</option>
             </select>
           </div>
@@ -1135,7 +1135,7 @@ onMounted(load);
 
     <!-- Tab 3: Custom Rules -->
     <div v-else class="space-y-4">
-      <form class="card p-4 grid gap-2.5 sm:grid-cols-12 items-end" @submit.prevent="addCustomRule">
+      <form class="card p-4 grid grid-cols-1 gap-2.5 sm:grid-cols-12 items-end" @submit.prevent="addCustomRule">
         <div class="sm:col-span-3">
           <label class="mb-1 block text-xs font-medium text-slate-700">规则类型</label>
           <select v-model="quickRule.rule_type" class="select w-full">
@@ -1312,26 +1312,26 @@ onMounted(load);
           <div
             v-for="item in filteredCatalog"
             :key="item.key"
-            class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3 hover:bg-slate-50/70"
+            class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-3 hover:bg-slate-50/70"
           >
             <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <span class="text-xs font-semibold text-slate-800">{{ item.name }}</span>
                 <Badge tone="neutral">{{ item.category }}</Badge>
               </div>
               <div class="text-[11px] text-slate-500">{{ item.description }}</div>
             </div>
-            <div class="flex items-center gap-2 shrink-0">
+            <div class="flex items-center gap-2 w-full sm:w-auto sm:shrink-0">
               <input
                 v-model="catalogTargets[item.key]"
                 list="rule-target-options"
                 type="text"
-                class="input w-32 py-1 text-xs"
+                class="input flex-1 sm:w-32 sm:flex-none py-1 text-xs"
                 :disabled="item.alreadyAdded"
               />
               <button
                 type="button"
-                class="btn btn-sm"
+                class="btn btn-sm shrink-0"
                 :class="item.alreadyAdded ? 'btn-secondary' : 'btn-primary'"
                 :disabled="item.alreadyAdded || catalogAddingKey === item.key"
                 @click="addFromCatalog(item)"

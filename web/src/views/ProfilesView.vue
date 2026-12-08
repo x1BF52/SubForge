@@ -750,7 +750,7 @@ onMounted(load);
     <div class="flex items-center gap-1 border-b border-slate-200 overflow-x-auto no-scrollbar">
       <button
         type="button"
-        class="px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 whitespace-nowrap transition cursor-pointer"
+        class="px-3.5 py-2 text-sm font-medium border-b-2 whitespace-nowrap shrink-0 transition cursor-pointer"
         :class="
           activeTab === 'profiles'
             ? 'border-blue-600 text-blue-700'
@@ -762,7 +762,7 @@ onMounted(load);
       </button>
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 whitespace-nowrap transition cursor-pointer"
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium border-b-2 whitespace-nowrap shrink-0 transition cursor-pointer"
         :class="
           activeTab === 'tokens'
             ? 'border-blue-600 text-blue-700'
@@ -858,8 +858,8 @@ onMounted(load);
     <!-- Tab 2: Independent Managed Tokens -->
     <div v-else class="space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs">
-        <div class="flex flex-wrap items-center gap-2 text-slate-600">
-          <select v-model="tokenFilterProfileId" class="select py-1 text-xs">
+        <div class="flex flex-col sm:flex-row sm:items-center gap-2 text-slate-600 w-full sm:w-auto">
+          <select v-model="tokenFilterProfileId" class="select w-full sm:w-auto py-1 text-xs">
             <option value="all">全部方案 ({{ tokens.length }})</option>
             <option v-for="p in profiles" :key="p.id" :value="p.id">
               {{ p.name }} ({{ tokenCountByProfile.get(p.id) || 0 }})
@@ -991,7 +991,7 @@ onMounted(load);
     >
       <div class="space-y-4">
         <!-- Tier 1 & Tier 2 controls -->
-        <div class="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 sm:grid-cols-2">
+        <div class="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 sm:grid-cols-2">
           <div>
             <div class="mb-1.5 text-xs font-semibold text-slate-700">第一层：来源大类优先级</div>
             <div class="space-y-1">

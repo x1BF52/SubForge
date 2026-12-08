@@ -121,7 +121,7 @@ onMounted(load);
     </div>
 
     <!-- Fetch & Sync Settings -->
-    <div class="card p-5 space-y-4">
+    <div class="card p-4 sm:p-5 space-y-4">
       <h3 class="text-sm font-semibold text-slate-800">网络与定时同步</h3>
       <div class="space-y-3">
         <div>
@@ -147,7 +147,7 @@ onMounted(load);
           />
         </div>
 
-        <div class="grid gap-3 sm:grid-cols-2">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">机场自动刷新间隔（分钟，0 为关闭）</label>
             <input v-model.number="settings.auto_sync_interval_min" type="number" min="0" class="input" />
@@ -168,10 +168,10 @@ onMounted(load);
     </div>
 
     <!-- Change Password -->
-    <div v-if="!disableAuth" class="card p-5 space-y-4">
+    <div v-if="!disableAuth" class="card p-4 sm:p-5 space-y-4">
       <h3 class="text-sm font-semibold text-slate-800">修改管理员密码</h3>
       <form class="space-y-3" @submit.prevent="changePassword">
-        <div class="grid gap-3 sm:grid-cols-3">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">当前密码</label>
             <input v-model="pwdForm.currentPassword" type="password" autocomplete="current-password" class="input" required />
@@ -192,7 +192,7 @@ onMounted(load);
     </div>
 
     <!-- Backup & Restore -->
-    <div class="card p-5 space-y-4">
+    <div class="card p-4 sm:p-5 space-y-4">
       <h3 class="text-sm font-semibold text-slate-800">数据备份与维护</h3>
       <p class="text-xs text-slate-500">
         导出包含全部机场配置、自建节点、链式代理、规则集、自定义规则、策略组、订阅方案和 Token 的 JSON 文件，方便跨机器一键迁移。

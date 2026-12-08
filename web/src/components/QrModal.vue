@@ -87,7 +87,7 @@ async function handleCopy() {
             type="text"
             readonly
             :value="activeTab === 'mihomo' ? mihomoUrl : base64Url"
-            class="input font-mono text-xs bg-slate-50"
+            class="input min-w-0 flex-1 font-mono text-xs bg-slate-50"
             @focus="($event.target as HTMLInputElement).select()"
           />
           <button type="button" class="btn btn-primary shrink-0" @click="handleCopy">

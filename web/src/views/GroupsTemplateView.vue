@@ -327,10 +327,10 @@ onMounted(load);
       </div>
     </div>
 
-    <div class="flex gap-1 border-b border-slate-200">
+    <div class="flex items-center gap-1 border-b border-slate-200 overflow-x-auto no-scrollbar">
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium transition cursor-pointer"
+        class="border-b-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap shrink-0 transition cursor-pointer"
         :class="
           activeTab === 'groups'
             ? 'border-blue-600 text-blue-700'
@@ -342,7 +342,7 @@ onMounted(load);
       </button>
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium transition cursor-pointer"
+        class="border-b-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap shrink-0 transition cursor-pointer"
         :class="
           activeTab === 'template'
             ? 'border-blue-600 text-blue-700'
@@ -360,9 +360,9 @@ onMounted(load);
       <div class="divide-y divide-slate-100 md:hidden">
         <div v-for="(g, idx) in groups" :key="g.id" class="p-3.5 space-y-2 text-xs" :class="{ 'opacity-55': !g.enabled }">
           <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0 space-y-1">
+            <div class="min-w-0 w-full space-y-1">
               <div class="flex flex-wrap items-center gap-1.5">
-                <span class="font-semibold text-sm text-slate-900">{{ g.name }}</span>
+                <span class="font-semibold text-sm text-slate-900 break-words">{{ g.name }}</span>
                 <Badge tone="blue">{{ g.type }}</Badge>
                 <button type="button" class="cursor-pointer" @click="toggleGroupEnabled(g)">
                   <Badge :tone="g.enabled ? 'green' : 'neutral'">{{ g.enabled ? '启用' : '停用' }}</Badge>
