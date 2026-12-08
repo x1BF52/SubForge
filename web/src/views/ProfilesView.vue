@@ -52,6 +52,7 @@ const rulesets = ref<RulesetItem[]>([]);
 // Edit Profile modal
 const editOpen = ref(false);
 const editingId = ref<string | null>(null);
+const savingProfile = ref(false);
 const form = ref({
   name: '',
   slug: '',
@@ -78,9 +79,11 @@ const form = ref({
 
 // Managed Tokens state
 const tokenFilterProfileId = ref('all');
+const tokenSearch = ref('');
 const revealedTokenIds = ref<Record<string, boolean>>({});
 const tokenModalOpen = ref(false);
 const editingTokenId = ref<string | null>(null);
+const savingToken = ref(false);
 const tokenForm = ref({
   name: '',
   profile_id: '',
@@ -187,9 +190,41 @@ const tokenCountByProfile = computed(() => {
 });
 
 const filteredTokens = computed(() => {
-  if (tokenFilterProfileId.value === 'all') return tokens.value;
-  return tokens.value.filter((t) => t.profile_id === tokenFilterProfileId.value);
+  const q = tokenSearch.value.trim().toLowerCase();
+  return tokens.value.filter((t) => {
+    if (tokenFilterProfileId.value !== 'all' && t.profile_id !== tokenFilterProfileId.value) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      t.name.toLowerCase().includes(q) ||
+      t.note.toLowerCase().includes(q) ||
+      t.profile_name.toLowerCase().includes(q) ||
+      t.token.toLowerCase().includes(q)
+    );
+  });
 });
+
+const finalTargetOptions = computed(() => {
+  const names = groups.value.map((g) => g.name);
+  const set = new Set<string>([...names, 'DIRECT', 'REJECT']);
+  if (form.value.final_target && !set.has(form.value.final_target)) {
+    return [form.value.final_target, ...names, 'DIRECT', 'REJECT'];
+  }
+  return [...names, 'DIRECT', 'REJECT'];
+});
+
+function onProfileNameBlur() {
+  if (!editingId.value && !form.value.slug.trim() && form.value.name.trim()) {
+    const ascii = form.value.name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    if (ascii) form.value.slug = ascii;
+  }
+}
 
 function tokenStatus(t: ProfileTokenItem): { label: string; tone: 'green' | 'red' | 'amber' | 'neutral' } {
   if (!t.enabled) return { label: '已停用', tone: 'neutral' };
@@ -240,6 +275,12 @@ async function load() {
     subscriptions.value = sRes.items;
     groups.value = gRes.items;
     rulesets.value = rRes.items;
+    if (
+      tokenFilterProfileId.value !== 'all' &&
+      !pRes.items.some((p) => p.id === tokenFilterProfileId.value)
+    ) {
+      tokenFilterProfileId.value = 'all';
+    }
   } catch (err) {
     notify(err instanceof Error ? err.message : '加载失败', 'error');
   }
@@ -328,6 +369,10 @@ function openEditToken(t: ProfileTokenItem) {
 }
 
 async function saveToken() {
+  if (!tokenForm.value.name.trim() || !tokenForm.value.profile_id) {
+    notify('请填写备注名称并选择绑定方案', 'error');
+    return;
+  }
   const expiresAt = tokenForm.value.expires_local
     ? new Date(tokenForm.value.expires_local).getTime()
     : null;
@@ -345,6 +390,7 @@ async function saveToken() {
   if (tokenForm.value.custom_token.trim()) {
     payload.token = tokenForm.value.custom_token.trim();
   }
+  savingToken.value = true;
   try {
     if (editingTokenId.value) {
       await api(`/api/tokens/${editingTokenId.value}`, { method: 'PUT', body: payload });
@@ -358,6 +404,8 @@ async function saveToken() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '保存失败', 'error');
+  } finally {
+    savingToken.value = false;
   }
 }
 
@@ -431,6 +479,11 @@ function toggleArrayItem(arr: string[], id: string) {
 }
 
 async function saveProfile() {
+  if (!form.value.name.trim() || !form.value.slug.trim()) {
+    notify('请填写方案名称和英文标识 (slug)', 'error');
+    return;
+  }
+  savingProfile.value = true;
   try {
     if (editingId.value) {
       await api(`/api/profiles/${editingId.value}`, { method: 'PUT', body: form.value });
@@ -443,6 +496,8 @@ async function saveProfile() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '保存失败', 'error');
+  } finally {
+    savingProfile.value = false;
   }
 }
 
@@ -615,6 +670,7 @@ async function applyAutoSortReset() {
       },
     });
     await reloadOrderNodes(orderProfile.value.id);
+    orderDirty.value = false;
     await load();
     notify('已按来源优先级与自动排序器重新排列');
   } catch (err) {
@@ -646,6 +702,13 @@ async function saveNodeOrder() {
   } finally {
     orderSaving.value = false;
   }
+}
+
+function closeOrderModal() {
+  if (orderDirty.value && !confirm('节点排序修改尚未保存，确定放弃修改并关闭？')) {
+    return;
+  }
+  orderOpen.value = false;
 }
 
 onMounted(load);
@@ -684,10 +747,10 @@ onMounted(load);
     </div>
 
     <!-- Top Tab Bar -->
-    <div class="flex flex-wrap items-center gap-1 border-b border-slate-200">
+    <div class="flex items-center gap-1 border-b border-slate-200 overflow-x-auto no-scrollbar">
       <button
         type="button"
-        class="px-3.5 py-2 text-xs font-medium border-b-2 transition cursor-pointer"
+        class="px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'profiles'
             ? 'border-blue-600 text-blue-700'
@@ -699,7 +762,7 @@ onMounted(load);
       </button>
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border-b-2 transition cursor-pointer"
+        class="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'tokens'
             ? 'border-blue-600 text-blue-700'
@@ -794,18 +857,23 @@ onMounted(load);
 
     <!-- Tab 2: Independent Managed Tokens -->
     <div v-else class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs">
         <div class="flex flex-wrap items-center gap-2 text-slate-600">
-          <span>按方案筛选：</span>
           <select v-model="tokenFilterProfileId" class="select py-1 text-xs">
             <option value="all">全部方案 ({{ tokens.length }})</option>
             <option v-for="p in profiles" :key="p.id" :value="p.id">
               {{ p.name }} ({{ tokenCountByProfile.get(p.id) || 0 }})
             </option>
           </select>
+          <input
+            v-model="tokenSearch"
+            type="text"
+            class="input w-full sm:w-52 py-1 text-xs"
+            placeholder="搜索备注 / 说明 / Token..."
+          />
         </div>
-        <div class="text-slate-500">
-          提示：切换任意 Token 的「绑定方案」后，对方客户端无需更换订阅链接，下次更新自动切换内容。
+        <div class="text-slate-500 text-[11px]">
+          切换「绑定方案」即热生效，客户端无需更换订阅链接。
         </div>
       </div>
 
@@ -917,9 +985,9 @@ onMounted(load);
     <!-- Node Ordering Modal -->
     <Modal
       :open="orderOpen"
-      :title="orderProfile ? `${orderProfile.name} · 拖拽调整节点顺序` : '节点排序'"
+      :title="orderProfile ? `${orderProfile.name} · 调整节点顺序` : '节点排序'"
       max-width="max-w-5xl"
-      @close="orderOpen = false"
+      @close="closeOrderModal"
     >
       <div class="space-y-4">
         <!-- Tier 1 & Tier 2 controls -->
@@ -1020,11 +1088,11 @@ onMounted(load);
               v-for="{ node, fullIdx } in filteredOrderNodes"
               :key="node.stableKey"
               :draggable="!isOrderFiltered"
-              class="flex items-center justify-between gap-2 px-3 py-2 text-xs transition hover:bg-slate-50 select-none"
+              class="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 sm:gap-2 px-3 py-2.5 sm:py-2 text-xs transition hover:bg-slate-50 select-none"
               :class="{
                 'bg-blue-50/40': node.pinned,
                 'opacity-45 bg-slate-50': node.excluded || dragIndex === fullIdx,
-                'cursor-grab active:cursor-grabbing': !isOrderFiltered,
+                'sm:cursor-grab sm:active:cursor-grabbing': !isOrderFiltered,
                 'border-t-2 !border-t-blue-500 bg-blue-50/30': dragOverIndex === fullIdx && dragIndex !== fullIdx,
               }"
               @dragstart="onDragStart(fullIdx)"
@@ -1032,71 +1100,77 @@ onMounted(load);
               @dragend="onDragEnd"
               @drop="onDrop(fullIdx)"
             >
-              <div class="flex items-center gap-2 min-w-0 flex-1">
-                <GripVertical v-if="!isOrderFiltered" class="h-4 w-4 shrink-0 text-slate-400" />
-                <span class="w-7 shrink-0 text-right font-mono text-[11px] text-slate-400">#{{ fullIdx + 1 }}</span>
-                <span class="truncate font-medium text-slate-800" :class="{ 'line-through': node.excluded }">
+              <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+                <GripVertical v-if="!isOrderFiltered" class="hidden sm:block h-4 w-4 shrink-0 text-slate-400" />
+                <span class="w-6 sm:w-7 shrink-0 text-right font-mono text-[11px] text-slate-400">#{{ fullIdx + 1 }}</span>
+                <span class="truncate font-medium text-slate-800 flex-1 min-w-0" :class="{ 'line-through': node.excluded }">
                   {{ node.name }}
                 </span>
-                <Badge tone="neutral">{{ node.type }}</Badge>
-                <Badge :tone="node.isChain ? 'amber' : 'blue'">{{ node.sourceName }}</Badge>
-                <span v-if="node.dialerProxy" class="hidden sm:inline text-[11px] text-slate-400">
+                <Badge tone="neutral" class="hidden sm:inline-flex">{{ node.type }}</Badge>
+                <Badge :tone="node.isChain ? 'amber' : 'blue'" class="hidden sm:inline-flex">{{ node.sourceName }}</Badge>
+                <span v-if="node.dialerProxy" class="hidden md:inline text-[11px] text-slate-400">
                   经由 {{ node.dialerProxy }}
                 </span>
               </div>
 
-              <div class="flex items-center gap-0.5 shrink-0">
-                <button
-                  type="button"
-                  class="rounded p-1 hover:bg-slate-200/70 cursor-pointer"
-                  :class="node.pinned ? 'text-blue-600' : 'text-slate-400'"
-                  title="置顶锁定（刷新保持最前）"
-                  @click="togglePin(node)"
-                >
-                  <Pin class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="rounded p-1 hover:bg-slate-200/70 cursor-pointer"
-                  :class="node.excluded ? 'text-rose-600' : 'text-slate-400'"
-                  :title="node.excluded ? '恢复节点' : '在此方案中排除'"
-                  @click="toggleExclude(node)"
-                >
-                  <EyeOff v-if="node.excluded" class="h-3.5 w-3.5" />
-                  <Eye v-else class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
-                  title="移到最顶"
-                  @click="moveNodeToEdge(node.stableKey, 'top')"
-                >
-                  <ChevronsUp class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
-                  title="上移一位"
-                  @click="moveNodeByKey(node.stableKey, -1)"
-                >
-                  <ArrowUp class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
-                  title="下移一位"
-                  @click="moveNodeByKey(node.stableKey, 1)"
-                >
-                  <ArrowDown class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  class="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
-                  title="移到最底"
-                  @click="moveNodeToEdge(node.stableKey, 'bottom')"
-                >
-                  <ChevronsDown class="h-3.5 w-3.5" />
-                </button>
+              <div class="flex items-center justify-between sm:justify-end gap-2 pl-7 sm:pl-0 shrink-0">
+                <div class="flex items-center gap-1 sm:hidden min-w-0">
+                  <Badge tone="neutral">{{ node.type }}</Badge>
+                  <Badge :tone="node.isChain ? 'amber' : 'blue'">{{ node.sourceName }}</Badge>
+                </div>
+                <div class="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    class="rounded p-1.5 sm:p-1 hover:bg-slate-200/70 cursor-pointer"
+                    :class="node.pinned ? 'text-blue-600' : 'text-slate-400'"
+                    title="置顶锁定（刷新保持最前）"
+                    @click="togglePin(node)"
+                  >
+                    <Pin class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded p-1.5 sm:p-1 hover:bg-slate-200/70 cursor-pointer"
+                    :class="node.excluded ? 'text-rose-600' : 'text-slate-400'"
+                    :title="node.excluded ? '恢复节点' : '在此方案中排除'"
+                    @click="toggleExclude(node)"
+                  >
+                    <EyeOff v-if="node.excluded" class="h-3.5 w-3.5" />
+                    <Eye v-else class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded p-1.5 sm:p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                    title="移到最顶"
+                    @click="moveNodeToEdge(node.stableKey, 'top')"
+                  >
+                    <ChevronsUp class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded p-1.5 sm:p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                    title="上移一位"
+                    @click="moveNodeByKey(node.stableKey, -1)"
+                  >
+                    <ArrowUp class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded p-1.5 sm:p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                    title="下移一位"
+                    @click="moveNodeByKey(node.stableKey, 1)"
+                  >
+                    <ArrowDown class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded p-1.5 sm:p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 cursor-pointer"
+                    title="移到最底"
+                    @click="moveNodeToEdge(node.stableKey, 'bottom')"
+                  >
+                    <ChevronsDown class="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1104,7 +1178,7 @@ onMounted(load);
       </div>
 
       <template #footer>
-        <button type="button" class="btn btn-secondary" @click="orderOpen = false">取消</button>
+        <button type="button" class="btn btn-secondary" @click="closeOrderModal">取消</button>
         <button type="button" class="btn btn-primary" :disabled="orderSaving" @click="saveNodeOrder">
           <Save class="h-3.5 w-3.5" />
           {{ orderSaving ? '保存中...' : '保存节点顺序' }}
@@ -1118,7 +1192,7 @@ onMounted(load);
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">方案名称 *</label>
-            <input v-model="form.name" type="text" class="input" placeholder="例如：主力全量 / 手机精简" />
+            <input v-model="form.name" type="text" class="input" placeholder="例如：主力全量 / 手机精简" @blur="onProfileNameBlur" />
           </div>
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">英文文件名标识 (slug) *</label>
@@ -1212,9 +1286,7 @@ onMounted(load);
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">兜底策略 (MATCH)</label>
             <select v-model="form.final_target" class="select w-full">
-              <option v-for="g in groups" :key="g.id" :value="g.name">{{ g.name }}</option>
-              <option value="DIRECT">DIRECT</option>
-              <option value="REJECT">REJECT</option>
+              <option v-for="opt in finalTargetOptions" :key="opt" :value="opt">{{ opt }}</option>
             </select>
           </div>
           <div>
@@ -1289,7 +1361,9 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="editOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="saveProfile">保存</button>
+        <button type="button" class="btn btn-primary" :disabled="savingProfile" @click="saveProfile">
+          {{ savingProfile ? '保存中...' : '保存' }}
+        </button>
       </template>
     </Modal>
 
@@ -1405,8 +1479,8 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="tokenModalOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="saveToken">
-          {{ editingTokenId ? '保存修改' : '签发 Token' }}
+        <button type="button" class="btn btn-primary" :disabled="savingToken" @click="saveToken">
+          {{ savingToken ? '提交中...' : editingTokenId ? '保存修改' : '签发 Token' }}
         </button>
       </template>
     </Modal>

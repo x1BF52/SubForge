@@ -22,6 +22,8 @@ const importing = ref(false);
 // Edit custom node modal
 const editNodeOpen = ref(false);
 const editingNodeId = ref<string | null>(null);
+const savingNode = ref(false);
+const nodeSearch = ref('');
 const nodeForm = ref({
   name: '',
   enabled: true,
@@ -32,11 +34,24 @@ const nodeForm = ref({
 // Chain proxy modal
 const chainOpen = ref(false);
 const editingChainId = ref<string | null>(null);
+const savingChain = ref(false);
 const chainForm = ref({
   name: '',
   landing_key: '',
   dialer_proxy: '',
   enabled: true,
+});
+
+const filteredNodes = computed(() => {
+  const q = nodeSearch.value.trim().toLowerCase();
+  if (!q) return nodes.value;
+  return nodes.value.filter(
+    (n) =>
+      n.name.toLowerCase().includes(q) ||
+      String(n.proxy.type || '').toLowerCase().includes(q) ||
+      String(n.proxy.server || '').toLowerCase().includes(q) ||
+      n.dialer_proxy.toLowerCase().includes(q),
+  );
 });
 
 const landingMap = computed(() => {
@@ -88,13 +103,18 @@ function toSimpleYaml(obj: Record<string, unknown>, indent = 0): string {
     .map(([k, v]) => {
       if (v === null || v === undefined) return `${pad}${k}: null`;
       if (typeof v === 'object' && !Array.isArray(v)) {
-        return `${pad}${k}:\n${toSimpleYaml(v as Record<string, unknown>, indent + 2)}`;
+        const inner = Object.keys(v as Record<string, unknown>).length;
+        return inner === 0 ? `${pad}${k}: {}` : `${pad}${k}:\n${toSimpleYaml(v as Record<string, unknown>, indent + 2)}`;
       }
       if (Array.isArray(v)) {
         return `${pad}${k}: ${JSON.stringify(v)}`;
       }
       if (typeof v === 'string') {
-        const needsQuote = /[:#{}[\],&*?|\-><!%@`]|^\s|\s$/.test(v) || v === '';
+        const needsQuote =
+          /[:#{}[\],&*?|\-><!%@`\r\n]|^\s|\s$/.test(v) ||
+          v === '' ||
+          /^(true|false|null|yes|no|on|off|~)$/i.test(v) ||
+          /^-?\d+(\.\d+)?$/.test(v);
         return `${pad}${k}: ${needsQuote ? JSON.stringify(v) : v}`;
       }
       return `${pad}${k}: ${String(v)}`;
@@ -115,6 +135,7 @@ function openEditNode(item: CustomNodeItem) {
 
 async function saveNode() {
   if (!editingNodeId.value) return;
+  savingNode.value = true;
   try {
     await api(`/api/nodes/${editingNodeId.value}`, {
       method: 'PUT',
@@ -125,6 +146,8 @@ async function saveNode() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '更新失败', 'error');
+  } finally {
+    savingNode.value = false;
   }
 }
 
@@ -153,9 +176,10 @@ async function deleteNode(item: CustomNodeItem) {
 
 function openCreateChain() {
   editingChainId.value = null;
+  const firstLanding = landingOptions.value[0];
   chainForm.value = {
-    name: '',
-    landing_key: landingOptions.value[0]?.key || '',
+    name: firstLanding ? `🔗 [链式] ${firstLanding.label}` : '',
+    landing_key: firstLanding?.key || '',
     dialer_proxy: dialerGroupOptions.value[0] || '',
     enabled: true,
   };
@@ -183,6 +207,11 @@ function autoFillChainName() {
 }
 
 async function saveChain() {
+  if (!chainForm.value.landing_key || !chainForm.value.dialer_proxy.trim() || !chainForm.value.name.trim()) {
+    notify('请完整填写落地节点、前置中转代理与链式节点名称', 'error');
+    return;
+  }
+  savingChain.value = true;
   try {
     if (editingChainId.value) {
       await api(`/api/chains/${editingChainId.value}`, {
@@ -198,6 +227,8 @@ async function saveChain() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '保存失败', 'error');
+  } finally {
+    savingChain.value = false;
   }
 }
 
@@ -245,10 +276,10 @@ onMounted(load);
     </div>
 
     <!-- Tabs -->
-    <div class="flex gap-1 border-b border-slate-200">
+    <div class="flex gap-1 border-b border-slate-200 overflow-x-auto no-scrollbar">
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium transition cursor-pointer"
+        class="border-b-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'nodes'
             ? 'border-blue-600 text-blue-700'
@@ -260,7 +291,7 @@ onMounted(load);
       </button>
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium transition cursor-pointer"
+        class="border-b-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'chains'
             ? 'border-blue-600 text-blue-700'
@@ -273,7 +304,17 @@ onMounted(load);
     </div>
 
     <!-- Custom Nodes List -->
-    <div v-if="activeTab === 'nodes'">
+    <div v-if="activeTab === 'nodes'" class="space-y-3">
+      <div v-if="nodes.length > 0" class="flex items-center justify-between gap-2">
+        <input
+          v-model="nodeSearch"
+          type="text"
+          class="input max-w-xs py-1.5 text-xs"
+          placeholder="搜索节点名 / 协议 / 服务器..."
+        />
+        <span class="text-xs text-slate-400 shrink-0">{{ filteredNodes.length }} / {{ nodes.length }}</span>
+      </div>
+
       <div v-if="nodes.length === 0" class="card p-10 text-center">
         <p class="text-sm text-slate-500">暂无自建节点，支持批量粘贴 vless / vmess / ss / trojan / hy2 / tuic / anytls / wg 链接或 Clash YAML。</p>
         <button type="button" class="btn btn-primary btn-sm mt-3" @click="importOpen = true">
@@ -282,7 +323,35 @@ onMounted(load);
         </button>
       </div>
       <div v-else class="card overflow-hidden">
-        <div class="overflow-x-auto">
+        <!-- Mobile card list -->
+        <div class="divide-y divide-slate-100 md:hidden">
+          <div v-for="n in filteredNodes" :key="n.id" class="p-3.5 space-y-2 text-xs" :class="{ 'opacity-60': !n.enabled }">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 space-y-1">
+                <div class="font-semibold text-sm text-slate-800 break-words">{{ n.name }}</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="blue">{{ n.proxy.type }}</Badge>
+                  <button type="button" class="cursor-pointer" @click="toggleNode(n)">
+                    <Badge :tone="n.enabled ? 'green' : 'neutral'">{{ n.enabled ? '已启用' : '已停用' }}</Badge>
+                  </button>
+                  <Badge v-if="n.dialer_proxy" tone="amber">经由 {{ n.dialer_proxy }}</Badge>
+                </div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" class="btn btn-secondary btn-sm" @click="openEditNode(n)">
+                  <Pencil class="h-3.5 w-3.5" />
+                </button>
+                <button type="button" class="btn btn-danger btn-sm" @click="deleteNode(n)">
+                  <Trash2 class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            <div class="font-mono text-[11px] text-slate-400 break-all">{{ n.proxy.server }}:{{ n.proxy.port }}</div>
+          </div>
+        </div>
+
+        <!-- Desktop table -->
+        <div class="hidden md:block overflow-x-auto">
           <table class="w-full text-left text-xs">
             <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
               <tr>
@@ -295,7 +364,7 @@ onMounted(load);
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-              <tr v-for="n in nodes" :key="n.id" class="hover:bg-slate-50/70">
+              <tr v-for="n in filteredNodes" :key="n.id" class="hover:bg-slate-50/70">
                 <td class="px-4 py-3 font-medium text-slate-800">{{ n.name }}</td>
                 <td class="px-4 py-3"><Badge tone="blue">{{ n.proxy.type }}</Badge></td>
                 <td class="px-4 py-3 font-mono text-slate-500">{{ n.proxy.server }}:{{ n.proxy.port }}</td>
@@ -423,7 +492,9 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="editNodeOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="saveNode">保存</button>
+        <button type="button" class="btn btn-primary" :disabled="savingNode" @click="saveNode">
+          {{ savingNode ? '保存中...' : '保存' }}
+        </button>
       </template>
     </Modal>
 
@@ -435,6 +506,9 @@ onMounted(load);
       @close="chainOpen = false"
     >
       <div class="space-y-4">
+        <div v-if="landingOptions.length === 0" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          当前还没有可用的落地节点，请先在「自建节点」导入落地机，或在「机场订阅」同步机场节点。
+        </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-slate-700">落地节点 *</label>
           <select v-model="chainForm.landing_key" class="select w-full" @change="autoFillChainName">
@@ -469,7 +543,9 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="chainOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="saveChain">保存</button>
+        <button type="button" class="btn btn-primary" :disabled="savingChain || landingOptions.length === 0" @click="saveChain">
+          {{ savingChain ? '保存中...' : '保存' }}
+        </button>
       </template>
     </Modal>
 

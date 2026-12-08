@@ -91,6 +91,12 @@ function usedPercent(ui: SubscriptionUserinfo): number {
   return Math.min(100, Math.round((used / ui.total) * 100));
 }
 
+function statusTone(status: number): 'green' | 'blue' | 'red' {
+  if (status === 200) return 'green';
+  if (status === 304) return 'blue';
+  return 'red';
+}
+
 onMounted(load);
 </script>
 
@@ -115,15 +121,15 @@ onMounted(load);
 
     <div
       v-if="data && data.stats.unsyncedRulesets > 0"
-      class="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800"
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800"
     >
-      <div class="flex items-center gap-2">
-        <AlertTriangle class="h-4 w-4 shrink-0" />
+      <div class="flex items-start sm:items-center gap-2">
+        <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5 sm:mt-0" />
         <span>
           当前有 <strong>{{ data.stats.unsyncedRulesets }}</strong> 个已启用的规则集尚未拉取缓存。首次使用建议先在「系统设置」配好 GitHub 镜像/代理，再点击右上角「拉取全部规则集」。
         </span>
       </div>
-      <button type="button" class="btn btn-secondary btn-sm shrink-0" @click="emit('navigate', 'rules')">
+      <button type="button" class="btn btn-secondary btn-sm shrink-0 self-start sm:self-auto" @click="emit('navigate', 'rules')">
         查看规则集
       </button>
     </div>
@@ -146,7 +152,7 @@ onMounted(load);
           {{ data.stats.cachedRules.toLocaleString() }}
         </div>
         <div class="mt-1 text-[11px] text-slate-400">
-          {{ data.stats.rulesets }} 个规则集 · {{ data.stats.customRules }} 条置顶规则
+          {{ data.stats.rulesets }} 个规则集 · {{ data.stats.customRules }} 条自定义规则
         </div>
       </div>
 
@@ -215,43 +221,74 @@ onMounted(load);
 
     <!-- Recent Pull Audit Logs -->
     <div v-if="data" class="card overflow-hidden">
-      <div class="border-b border-slate-200 px-5 py-3.5">
+      <div class="border-b border-slate-200 px-4 sm:px-5 py-3.5">
         <h3 class="text-sm font-semibold text-slate-800">最近订阅拉取记录</h3>
       </div>
       <div v-if="data.recentLogs.length === 0" class="px-5 py-8 text-center text-sm text-slate-400">
         暂无拉取记录
       </div>
-      <div v-else class="overflow-x-auto">
-        <table class="w-full text-left text-xs">
-          <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
-            <tr>
-              <th class="px-4 py-2.5 font-medium">时间</th>
-              <th class="px-4 py-2.5 font-medium">方案</th>
-              <th class="px-4 py-2.5 font-medium">状态</th>
-              <th class="px-4 py-2.5 font-medium">来源 IP</th>
-              <th class="px-4 py-2.5 font-medium">客户端 UA</th>
-              <th class="px-4 py-2.5 font-medium">节点 / 规则</th>
-              <th class="px-4 py-2.5 font-medium">耗时</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100 text-slate-700">
-            <tr v-for="log in data.recentLogs" :key="log.id" class="hover:bg-slate-50/70">
-              <td class="px-4 py-2.5 whitespace-nowrap text-slate-500">{{ formatTime(log.created_at) }}</td>
-              <td class="px-4 py-2.5 whitespace-nowrap font-medium">
-                {{ log.profile_name }}
-                <span class="ml-1 text-[10px] text-slate-400 uppercase">{{ log.format }}</span>
-              </td>
-              <td class="px-4 py-2.5">
-                <Badge :tone="log.status === 200 ? 'green' : 'red'">{{ log.status }}</Badge>
-              </td>
-              <td class="px-4 py-2.5 font-mono text-slate-600">{{ log.ip }}</td>
-              <td class="px-4 py-2.5 max-w-[200px] truncate text-slate-500" :title="log.ua">{{ log.ua || '-' }}</td>
-              <td class="px-4 py-2.5 whitespace-nowrap">{{ log.node_count }} / {{ log.rule_count }}</td>
-              <td class="px-4 py-2.5 whitespace-nowrap text-slate-500">{{ log.duration_ms }}ms</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <template v-else>
+        <!-- Mobile card list -->
+        <div class="divide-y divide-slate-100 md:hidden">
+          <div v-for="log in data.recentLogs" :key="log.id" class="px-4 py-3 space-y-1.5 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <Badge :tone="statusTone(log.status)">{{ log.status }}</Badge>
+                <span class="font-medium text-slate-800 truncate">{{ log.profile_name }}</span>
+                <span class="text-[10px] text-slate-400 uppercase shrink-0">{{ log.format }}</span>
+              </div>
+              <span class="text-[11px] text-slate-400 shrink-0">{{ formatTime(log.created_at) }}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+              <span class="font-mono">{{ log.ip }}</span>
+              <span>{{ log.node_count }} 节点 / {{ log.rule_count }} 规则</span>
+              <span>{{ log.duration_ms }}ms</span>
+            </div>
+            <div v-if="log.message && log.message !== 'OK'" class="text-[11px] text-slate-600 break-all">
+              {{ log.message }}
+            </div>
+            <div v-if="log.ua" class="truncate text-[11px] text-slate-400">{{ log.ua }}</div>
+          </div>
+        </div>
+
+        <!-- Desktop table -->
+        <div class="hidden md:block overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+              <tr>
+                <th class="px-4 py-2.5 font-medium">时间</th>
+                <th class="px-4 py-2.5 font-medium">方案 / 备注</th>
+                <th class="px-4 py-2.5 font-medium">状态</th>
+                <th class="px-4 py-2.5 font-medium">来源 IP</th>
+                <th class="px-4 py-2.5 font-medium">客户端 UA</th>
+                <th class="px-4 py-2.5 font-medium">节点 / 规则</th>
+                <th class="px-4 py-2.5 font-medium">耗时</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 text-slate-700">
+              <tr v-for="log in data.recentLogs" :key="log.id" class="hover:bg-slate-50/70">
+                <td class="px-4 py-2.5 whitespace-nowrap text-slate-500">{{ formatTime(log.created_at) }}</td>
+                <td class="px-4 py-2.5">
+                  <div class="whitespace-nowrap font-medium">
+                    {{ log.profile_name }}
+                    <span class="ml-1 text-[10px] text-slate-400 uppercase">{{ log.format }}</span>
+                  </div>
+                  <div v-if="log.message && log.message !== 'OK'" class="text-[11px] text-slate-400 max-w-[220px] truncate" :title="log.message">
+                    {{ log.message }}
+                  </div>
+                </td>
+                <td class="px-4 py-2.5">
+                  <Badge :tone="statusTone(log.status)">{{ log.status }}</Badge>
+                </td>
+                <td class="px-4 py-2.5 font-mono text-slate-600">{{ log.ip }}</td>
+                <td class="px-4 py-2.5 max-w-[200px] truncate text-slate-500" :title="log.ua">{{ log.ua || '-' }}</td>
+                <td class="px-4 py-2.5 whitespace-nowrap">{{ log.node_count }} / {{ log.rule_count }}</td>
+                <td class="px-4 py-2.5 whitespace-nowrap text-slate-500">{{ log.duration_ms }}ms</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
     </div>
   </div>
 </template>

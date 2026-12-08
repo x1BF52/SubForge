@@ -643,8 +643,15 @@ rulesetRoutes.get('/custom-rules/export', (c) => {
 rulesetRoutes.put('/custom-rules/reorder', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { ids?: string[] };
   const ids = Array.isArray(body.ids) ? body.ids : [];
-  const stmt = getDb().prepare('UPDATE custom_rules SET sort_order = ? WHERE id = ?');
-  ids.forEach((id, idx) => stmt.run(idx, String(id)));
+  // Preserve existing custom rules' flow_order slots while swapping which rule occupies each slot
+  const currentSlots = getDb()
+    .prepare('SELECT flow_order FROM custom_rules ORDER BY flow_order ASC, sort_order ASC, created_at ASC')
+    .all() as { flow_order: number }[];
+  const stmt = getDb().prepare('UPDATE custom_rules SET sort_order = ?, flow_order = ? WHERE id = ?');
+  ids.forEach((id, idx) => {
+    const slotFlow = currentSlots[idx]?.flow_order ?? 1000 + idx;
+    stmt.run(idx, slotFlow, String(id));
+  });
   return c.json({ ok: true });
 });
 

@@ -87,6 +87,8 @@ const targetOptions = computed(() => [
 // Ruleset modal
 const rsModalOpen = ref(false);
 const editingRsId = ref<string | null>(null);
+const savingRs = ref(false);
+const rsSearch = ref('');
 const rsForm = ref({
   name: '',
   url: '',
@@ -105,6 +107,8 @@ const previewTitle = ref('');
 const previewRules = ref<{ total: number; sample: string[] } | null>(null);
 
 // Quick custom rule form
+const addingRule = ref(false);
+const crSearch = ref('');
 const quickRule = ref({
   rule_type: 'DOMAIN-SUFFIX',
   payload: '',
@@ -114,11 +118,49 @@ const quickRule = ref({
   comment: '',
 });
 
+// Edit custom rule modal
+const editCrOpen = ref(false);
+const editingCrId = ref<string | null>(null);
+const savingCr = ref(false);
+const editCrForm = ref({
+  rule_type: 'DOMAIN-SUFFIX',
+  payload: '',
+  target: 'DIRECT',
+  no_resolve: false,
+  position: 'top' as 'top' | 'bottom',
+  comment: '',
+  enabled: true,
+});
+
+const filteredRulesets = computed(() => {
+  const q = rsSearch.value.trim().toLowerCase();
+  if (!q) return rulesets.value;
+  return rulesets.value.filter(
+    (rs) =>
+      rs.name.toLowerCase().includes(q) ||
+      rs.target.toLowerCase().includes(q) ||
+      rs.url.toLowerCase().includes(q),
+  );
+});
+
+const filteredCustomRules = computed(() => {
+  const q = crSearch.value.trim().toLowerCase();
+  if (!q) return customRules.value;
+  return customRules.value.filter(
+    (cr) =>
+      cr.rule_type.toLowerCase().includes(q) ||
+      cr.payload.toLowerCase().includes(q) ||
+      cr.target.toLowerCase().includes(q) ||
+      cr.comment.toLowerCase().includes(q),
+  );
+});
+
 // Import custom rules modal (paste or file upload, append or replace)
 const bulkOpen = ref(false);
 const bulkText = ref('');
 const bulkMode = ref<'append' | 'replace'>('append');
 const bulkPosition = ref<'top' | 'bottom'>('top');
+const bulkImporting = ref(false);
 const ruleFileInput = ref<HTMLInputElement | null>(null);
 
 // Subconverter .ini import modal
@@ -159,8 +201,13 @@ async function load() {
     customRules.value = crRes.items;
     groups.value = gRes.items;
     profiles.value = pRes.items;
-    if (!selectedProfileId.value && pRes.items.length > 0) {
+    if (
+      pRes.items.length > 0 &&
+      (!selectedProfileId.value || !pRes.items.some((p) => p.id === selectedProfileId.value))
+    ) {
       selectedProfileId.value = pRes.items[0].id;
+    } else if (pRes.items.length === 0) {
+      selectedProfileId.value = '';
     }
     if (selectedProfileId.value) {
       await loadPipeline();
@@ -384,6 +431,11 @@ function openEditRs(item: RulesetItem) {
 }
 
 async function saveRs() {
+  if (!rsForm.value.name.trim() || !rsForm.value.url.trim() || !rsForm.value.target.trim()) {
+    notify('请填写名称、规则集 URL 和策略目标', 'error');
+    return;
+  }
+  savingRs.value = true;
   try {
     if (editingRsId.value) {
       await api(`/api/rulesets/${editingRsId.value}`, { method: 'PUT', body: rsForm.value });
@@ -401,6 +453,8 @@ async function saveRs() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '保存失败', 'error');
+  } finally {
+    savingRs.value = false;
   }
 }
 
@@ -489,14 +543,54 @@ async function openPreviewRs(item: RulesetItem) {
 
 async function addCustomRule() {
   if (!quickRule.value.payload.trim()) return;
+  addingRule.value = true;
   try {
     await api('/api/custom-rules', { method: 'POST', body: quickRule.value });
+    const posLabel = quickRule.value.position === 'bottom' ? '兜底前' : '置顶';
     quickRule.value.payload = '';
     quickRule.value.comment = '';
-    notify('已添加置顶规则');
+    notify(`已添加${posLabel}自定义规则`);
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '添加失败', 'error');
+  } finally {
+    addingRule.value = false;
+  }
+}
+
+function openEditCustomRule(item: CustomRuleItem) {
+  editingCrId.value = item.id;
+  editCrForm.value = {
+    rule_type: item.rule_type,
+    payload: item.payload,
+    target: item.target,
+    no_resolve: item.no_resolve,
+    position: item.position,
+    comment: item.comment,
+    enabled: item.enabled,
+  };
+  editCrOpen.value = true;
+}
+
+async function saveEditCustomRule() {
+  if (!editingCrId.value) return;
+  if (!editCrForm.value.payload.trim() || !editCrForm.value.target.trim()) {
+    notify('请填写匹配内容和策略目标', 'error');
+    return;
+  }
+  savingCr.value = true;
+  try {
+    await api(`/api/custom-rules/${editingCrId.value}`, {
+      method: 'PUT',
+      body: editCrForm.value,
+    });
+    notify('自定义规则已更新');
+    editCrOpen.value = false;
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '更新失败', 'error');
+  } finally {
+    savingCr.value = false;
   }
 }
 
@@ -516,9 +610,13 @@ async function submitBulkRules() {
     notify('请粘贴规则内容或选择本地文件', 'error');
     return;
   }
-  if (bulkMode.value === 'replace' && !confirm('替换模式会清空现有的全部置顶自定义规则，确定继续？')) {
+  if (
+    bulkMode.value === 'replace' &&
+    !confirm(`替换模式会清空现有「${bulkPosition.value === 'bottom' ? '兜底前' : '置顶'}」位置的自定义规则，确定继续？`)
+  ) {
     return;
   }
+  bulkImporting.value = true;
   try {
     const res = await api<{ added: number; skipped: number }>('/api/custom-rules/bulk', {
       method: 'POST',
@@ -532,6 +630,8 @@ async function submitBulkRules() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '导入失败', 'error');
+  } finally {
+    bulkImporting.value = false;
   }
 }
 
@@ -581,8 +681,10 @@ async function toggleCustomRulePosition(item: CustomRuleItem) {
 }
 
 async function deleteCustomRule(item: CustomRuleItem) {
+  if (!confirm(`确定删除规则「${item.rule_type},${item.payload} → ${item.target}」？`)) return;
   try {
     await api(`/api/custom-rules/${item.id}`, { method: 'DELETE' });
+    notify('规则已删除');
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '删除失败', 'error');
@@ -646,10 +748,10 @@ onMounted(load);
     </div>
 
     <!-- Tabs -->
-    <div class="flex gap-1 border-b border-slate-200 overflow-x-auto">
+    <div class="flex gap-1 border-b border-slate-200 overflow-x-auto no-scrollbar">
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
+        class="border-b-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'visual'
             ? 'border-blue-600 text-blue-700'
@@ -661,7 +763,7 @@ onMounted(load);
       </button>
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
+        class="border-b-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'rulesets'
             ? 'border-blue-600 text-blue-700'
@@ -673,7 +775,7 @@ onMounted(load);
       </button>
       <button
         type="button"
-        class="border-b-2 px-4 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
+        class="border-b-2 px-3.5 py-2 text-sm font-medium whitespace-nowrap transition cursor-pointer"
         :class="
           activeTab === 'custom'
             ? 'border-blue-600 text-blue-700'
@@ -681,7 +783,7 @@ onMounted(load);
         "
         @click="activeTab = 'custom'"
       >
-        置顶自定义规则 ({{ customRules.length }})
+        自定义规则 ({{ customRules.length }})
       </button>
     </div>
 
@@ -702,14 +804,14 @@ onMounted(load);
           </div>
         </div>
 
-        <form class="flex flex-wrap gap-2" @submit.prevent="runSimulation()">
+        <form class="flex flex-col sm:flex-row gap-2" @submit.prevent="runSimulation()">
           <input
             v-model="simQuery"
             type="text"
-            class="input flex-1 min-w-[220px] font-mono text-xs"
-            placeholder="输入域名、完整网址、IPv4/IPv6 或进程名，例如 api.openai.com 或 192.168.1.1"
+            class="input flex-1 font-mono text-xs"
+            placeholder="输入域名、网址、IP 或进程名，例如 api.openai.com"
           />
-          <button type="submit" class="btn btn-primary btn-sm shrink-0" :disabled="simLoading">
+          <button type="submit" class="btn btn-primary btn-sm shrink-0 w-full sm:w-auto" :disabled="simLoading">
             <Play class="h-3.5 w-3.5" />
             {{ simLoading ? '匹配中...' : '模拟匹配' }}
           </button>
@@ -903,51 +1005,51 @@ onMounted(load);
     </div>
 
     <!-- Tab 2: Remote Rulesets -->
-    <div v-else-if="activeTab === 'rulesets'" class="card overflow-hidden">
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-xs">
-          <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
-            <tr>
-              <th class="px-3 py-2.5 font-medium">优先级顺序</th>
-              <th class="px-3 py-2.5 font-medium">名称</th>
-              <th class="px-3 py-2.5 font-medium">命中策略</th>
-              <th class="px-3 py-2.5 font-medium">缓存条数</th>
-              <th class="px-3 py-2.5 font-medium">状态 / 更新</th>
-              <th class="px-3 py-2.5 text-right font-medium">操作</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-100">
-            <tr v-for="(rs, idx) in rulesets" :key="rs.id" class="hover:bg-slate-50/70" :class="{ 'opacity-55': !rs.enabled }">
-              <td class="px-3 py-2.5 whitespace-nowrap">
-                <div class="inline-flex items-center gap-0.5">
-                  <button type="button" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer" :disabled="idx === 0" @click="moveRs(idx, -1)">
-                    <ArrowUp class="h-3.5 w-3.5" />
-                  </button>
-                  <button type="button" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer" :disabled="idx === rulesets.length - 1" @click="moveRs(idx, 1)">
-                    <ArrowDown class="h-3.5 w-3.5" />
-                  </button>
+    <div v-else-if="activeTab === 'rulesets'" class="space-y-3">
+      <div v-if="rulesets.length > 0" class="flex items-center justify-between gap-2">
+        <input
+          v-model="rsSearch"
+          type="text"
+          class="input max-w-xs py-1.5 text-xs"
+          placeholder="搜索规则集名称 / 目标 / URL..."
+        />
+        <span class="text-xs text-slate-400 shrink-0">{{ filteredRulesets.length }} / {{ rulesets.length }}</span>
+      </div>
+
+      <div class="card overflow-hidden">
+        <!-- Mobile card list -->
+        <div class="divide-y divide-slate-100 md:hidden">
+          <div v-for="(rs, idx) in filteredRulesets" :key="rs.id" class="p-3.5 space-y-2 text-xs" :class="{ 'opacity-60': !rs.enabled }">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-semibold text-sm text-slate-900 break-words">{{ rs.name }}</span>
+                  <Badge tone="blue">{{ rs.target }}</Badge>
                 </div>
-              </td>
-              <td class="px-3 py-2.5">
-                <div class="font-medium text-slate-800">{{ rs.name }}</div>
-                <div class="max-w-[260px] truncate font-mono text-[11px] text-slate-400" :title="rs.url">{{ rs.url }}</div>
-              </td>
-              <td class="px-3 py-2.5"><Badge tone="blue">{{ rs.target }}</Badge></td>
-              <td class="px-3 py-2.5 font-mono text-slate-700">{{ rs.rule_count.toLocaleString() }}</td>
-              <td class="px-3 py-2.5">
-                <div class="flex items-center gap-1.5">
-                  <button type="button" class="cursor-pointer" @click="toggleRs(rs)">
-                    <Badge :tone="!rs.enabled ? 'neutral' : rs.last_status === 'ok' ? 'green' : rs.last_status === 'error' ? 'red' : 'amber'">
-                      {{ !rs.enabled ? '停用' : rs.last_status === 'ok' ? '已缓存' : rs.last_status === 'error' ? '失败' : '未拉取' }}
-                    </Badge>
-                  </button>
-                  <span class="text-[11px] text-slate-400">{{ formatTime(rs.last_sync_at) }}</span>
-                </div>
-                <div v-if="rs.last_error" class="mt-0.5 max-w-[220px] truncate text-[11px] text-rose-600" :title="rs.last_error">
-                  {{ rs.last_error }}
-                </div>
-              </td>
-              <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                <div class="font-mono text-[11px] text-slate-400 break-all line-clamp-2">{{ rs.url }}</div>
+              </div>
+              <button type="button" class="cursor-pointer shrink-0" @click="toggleRs(rs)">
+                <Badge :tone="!rs.enabled ? 'neutral' : rs.last_status === 'ok' ? 'green' : rs.last_status === 'error' ? 'red' : 'amber'">
+                  {{ !rs.enabled ? '停用' : rs.last_status === 'ok' ? '已缓存' : rs.last_status === 'error' ? '失败' : '未拉取' }}
+                </Badge>
+              </button>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+              <span>{{ rs.rule_count.toLocaleString() }} 条规则</span>
+              <span>更新：{{ formatTime(rs.last_sync_at) }}</span>
+            </div>
+            <div v-if="rs.last_error" class="text-[11px] text-rose-600 break-words">{{ rs.last_error }}</div>
+            <div class="flex items-center justify-between pt-1.5 border-t border-slate-100">
+              <div v-if="!rsSearch.trim()" class="flex items-center gap-1">
+                <button type="button" class="rounded border border-slate-200 p-1.5 text-slate-500 disabled:opacity-35 cursor-pointer" :disabled="idx === 0" @click="moveRs(idx, -1)">
+                  <ArrowUp class="h-3.5 w-3.5" />
+                </button>
+                <button type="button" class="rounded border border-slate-200 p-1.5 text-slate-500 disabled:opacity-35 cursor-pointer" :disabled="idx === rulesets.length - 1" @click="moveRs(idx, 1)">
+                  <ArrowDown class="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <span v-else class="text-[11px] text-slate-400">搜索中暂停排序</span>
+              <div class="flex items-center gap-1.5">
                 <button type="button" class="btn btn-secondary btn-sm" :disabled="syncingId === rs.id" @click="syncOneRs(rs)">
                   <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingId === rs.id }" />
                 </button>
@@ -960,14 +1062,78 @@ onMounted(load);
                 <button type="button" class="btn btn-danger btn-sm" @click="deleteRs(rs)">
                   <Trash2 class="h-3.5 w-3.5" />
                 </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Desktop table -->
+        <div class="hidden md:block overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
+              <tr>
+                <th class="px-3 py-2.5 font-medium">优先级顺序</th>
+                <th class="px-3 py-2.5 font-medium">名称</th>
+                <th class="px-3 py-2.5 font-medium">命中策略</th>
+                <th class="px-3 py-2.5 font-medium">缓存条数</th>
+                <th class="px-3 py-2.5 font-medium">状态 / 更新</th>
+                <th class="px-3 py-2.5 text-right font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="(rs, idx) in filteredRulesets" :key="rs.id" class="hover:bg-slate-50/70" :class="{ 'opacity-55': !rs.enabled }">
+                <td class="px-3 py-2.5 whitespace-nowrap">
+                  <div v-if="!rsSearch.trim()" class="inline-flex items-center gap-0.5">
+                    <button type="button" class="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-35 cursor-pointer" :disabled="idx === 0" @click="moveRs(idx, -1)">
+                      <ArrowUp class="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" class="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-35 cursor-pointer" :disabled="idx === rulesets.length - 1" @click="moveRs(idx, 1)">
+                      <ArrowDown class="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <span v-else class="text-[11px] text-slate-400">-</span>
+                </td>
+                <td class="px-3 py-2.5">
+                  <div class="font-medium text-slate-800">{{ rs.name }}</div>
+                  <div class="max-w-[260px] truncate font-mono text-[11px] text-slate-400" :title="rs.url">{{ rs.url }}</div>
+                </td>
+                <td class="px-3 py-2.5"><Badge tone="blue">{{ rs.target }}</Badge></td>
+                <td class="px-3 py-2.5 font-mono text-slate-700">{{ rs.rule_count.toLocaleString() }}</td>
+                <td class="px-3 py-2.5">
+                  <div class="flex items-center gap-1.5">
+                    <button type="button" class="cursor-pointer" @click="toggleRs(rs)">
+                      <Badge :tone="!rs.enabled ? 'neutral' : rs.last_status === 'ok' ? 'green' : rs.last_status === 'error' ? 'red' : 'amber'">
+                        {{ !rs.enabled ? '停用' : rs.last_status === 'ok' ? '已缓存' : rs.last_status === 'error' ? '失败' : '未拉取' }}
+                      </Badge>
+                    </button>
+                    <span class="text-[11px] text-slate-400">{{ formatTime(rs.last_sync_at) }}</span>
+                  </div>
+                  <div v-if="rs.last_error" class="mt-0.5 max-w-[220px] truncate text-[11px] text-rose-600" :title="rs.last_error">
+                    {{ rs.last_error }}
+                  </div>
+                </td>
+                <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                  <button type="button" class="btn btn-secondary btn-sm" title="立即同步" :disabled="syncingId === rs.id" @click="syncOneRs(rs)">
+                    <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingId === rs.id }" />
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" title="预览规则" @click="openPreviewRs(rs)">
+                    <Eye class="h-3.5 w-3.5" />
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" title="编辑" @click="openEditRs(rs)">
+                    <Pencil class="h-3.5 w-3.5" />
+                  </button>
+                  <button type="button" class="btn btn-danger btn-sm" title="删除" @click="deleteRs(rs)">
+                    <Trash2 class="h-3.5 w-3.5" />
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
-    <!-- Tab 3: Custom Top Rules -->
+    <!-- Tab 3: Custom Rules -->
     <div v-else class="space-y-4">
       <form class="card p-4 grid gap-2.5 sm:grid-cols-12 items-end" @submit.prevent="addCustomRule">
         <div class="sm:col-span-3">
@@ -978,14 +1144,16 @@ onMounted(load);
         </div>
         <div class="sm:col-span-4">
           <label class="mb-1 block text-xs font-medium text-slate-700">匹配内容</label>
-          <input v-model="quickRule.payload" type="text" class="input font-mono text-xs" placeholder="例如：example.com 或 10.0.0.0/8" required />
+          <input v-model="quickRule.payload" type="text" class="input font-mono text-xs" placeholder="例如：example.com 或 ((NETWORK,UDP),(DST-PORT,443))" required />
         </div>
         <div class="sm:col-span-3">
           <label class="mb-1 block text-xs font-medium text-slate-700">策略目标</label>
           <input v-model="quickRule.target" list="rule-target-options" type="text" class="input text-xs" required />
         </div>
         <div class="sm:col-span-2">
-          <button type="submit" class="btn btn-primary w-full">添加规则</button>
+          <button type="submit" class="btn btn-primary w-full" :disabled="addingRule">
+            {{ addingRule ? '添加中...' : '添加规则' }}
+          </button>
         </div>
         <div class="sm:col-span-6">
           <input v-model="quickRule.comment" type="text" class="input text-xs" placeholder="备注（可选，例如：公司内网直连）" />
@@ -1004,59 +1172,119 @@ onMounted(load);
         </div>
       </form>
 
+      <div v-if="customRules.length > 0" class="flex items-center justify-between gap-2">
+        <input
+          v-model="crSearch"
+          type="text"
+          class="input max-w-xs py-1.5 text-xs"
+          placeholder="搜索规则内容 / 目标 / 备注..."
+        />
+        <span class="text-xs text-slate-400 shrink-0">{{ filteredCustomRules.length }} / {{ customRules.length }}</span>
+      </div>
+
       <div class="card overflow-hidden">
         <div v-if="customRules.length === 0" class="p-8 text-center text-sm text-slate-400">
-          暂无置顶自定义规则。你可以逐条添加，或点右上角「导入已有规则」直接上传/粘贴你写好的 Clash rules。
+          暂无自定义规则。你可以逐条添加，或点右上角「导入已有规则」直接上传/粘贴你写好的 Clash rules。
         </div>
-        <div v-else class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
-              <tr>
-                <th class="px-3 py-2.5 font-medium">顺序</th>
-                <th class="px-3 py-2.5 font-medium">位置</th>
-                <th class="px-3 py-2.5 font-medium">规则</th>
-                <th class="px-3 py-2.5 font-medium">策略目标</th>
-                <th class="px-3 py-2.5 font-medium">备注</th>
-                <th class="px-3 py-2.5 font-medium">状态</th>
-                <th class="px-3 py-2.5 text-right font-medium">操作</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100">
-              <tr v-for="(cr, idx) in customRules" :key="cr.id" :class="{ 'opacity-50': !cr.enabled }">
-                <td class="px-3 py-2.5 whitespace-nowrap">
-                  <button type="button" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer" :disabled="idx === 0" @click="moveCustomRule(idx, -1)">
+        <template v-else>
+          <!-- Mobile card list -->
+          <div class="divide-y divide-slate-100 md:hidden">
+            <div v-for="(cr, idx) in filteredCustomRules" :key="cr.id" class="p-3.5 space-y-2 text-xs" :class="{ 'opacity-55': !cr.enabled }">
+              <div class="font-mono text-slate-800 break-all">
+                {{ cr.rule_type }},{{ cr.payload }}<span v-if="cr.no_resolve" class="text-slate-400">,no-resolve</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <Badge tone="blue">→ {{ cr.target }}</Badge>
+                <button type="button" class="cursor-pointer" @click="toggleCustomRulePosition(cr)">
+                  <Badge :tone="cr.position === 'bottom' ? 'amber' : 'neutral'">
+                    {{ cr.position === 'bottom' ? '兜底前' : '置顶' }}
+                  </Badge>
+                </button>
+                <button type="button" class="cursor-pointer" @click="toggleCustomRule(cr)">
+                  <Badge :tone="cr.enabled ? 'green' : 'neutral'">{{ cr.enabled ? '启用' : '停用' }}</Badge>
+                </button>
+              </div>
+              <div v-if="cr.comment" class="text-[11px] text-slate-500">{{ cr.comment }}</div>
+              <div class="flex items-center justify-between pt-1.5 border-t border-slate-100">
+                <div v-if="!crSearch.trim()" class="flex items-center gap-1">
+                  <button type="button" class="rounded border border-slate-200 p-1.5 text-slate-500 disabled:opacity-35 cursor-pointer" :disabled="idx === 0" @click="moveCustomRule(idx, -1)">
                     <ArrowUp class="h-3.5 w-3.5" />
                   </button>
-                  <button type="button" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer" :disabled="idx === customRules.length - 1" @click="moveCustomRule(idx, 1)">
+                  <button type="button" class="rounded border border-slate-200 p-1.5 text-slate-500 disabled:opacity-35 cursor-pointer" :disabled="idx === customRules.length - 1" @click="moveCustomRule(idx, 1)">
                     <ArrowDown class="h-3.5 w-3.5" />
                   </button>
-                </td>
-                <td class="px-3 py-2.5 whitespace-nowrap">
-                  <button type="button" class="cursor-pointer" title="点击切换置顶/兜底前" @click="toggleCustomRulePosition(cr)">
-                    <Badge :tone="cr.position === 'bottom' ? 'amber' : 'blue'">
-                      {{ cr.position === 'bottom' ? '兜底前' : '置顶' }}
-                    </Badge>
+                </div>
+                <span v-else class="text-[11px] text-slate-400">搜索中暂停排序</span>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" class="btn btn-secondary btn-sm" @click="openEditCustomRule(cr)">
+                    <Pencil class="h-3.5 w-3.5" />
+                    编辑
                   </button>
-                </td>
-                <td class="px-3 py-2.5 font-mono text-slate-800">
-                  {{ cr.rule_type }},{{ cr.payload }}<span v-if="cr.no_resolve" class="text-slate-400">,no-resolve</span>
-                </td>
-                <td class="px-3 py-2.5"><Badge tone="blue">{{ cr.target }}</Badge></td>
-                <td class="px-3 py-2.5 text-slate-500">{{ cr.comment || '-' }}</td>
-                <td class="px-3 py-2.5">
-                  <button type="button" class="cursor-pointer" @click="toggleCustomRule(cr)">
-                    <Badge :tone="cr.enabled ? 'green' : 'neutral'">{{ cr.enabled ? '启用' : '停用' }}</Badge>
-                  </button>
-                </td>
-                <td class="px-3 py-2.5 text-right">
                   <button type="button" class="btn btn-danger btn-sm" @click="deleteCustomRule(cr)">
                     <Trash2 class="h-3.5 w-3.5" />
                   </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Desktop table -->
+          <div class="hidden md:block overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th class="px-3 py-2.5 font-medium">顺序</th>
+                  <th class="px-3 py-2.5 font-medium">位置</th>
+                  <th class="px-3 py-2.5 font-medium">规则</th>
+                  <th class="px-3 py-2.5 font-medium">策略目标</th>
+                  <th class="px-3 py-2.5 font-medium">备注</th>
+                  <th class="px-3 py-2.5 font-medium">状态</th>
+                  <th class="px-3 py-2.5 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <tr v-for="(cr, idx) in filteredCustomRules" :key="cr.id" :class="{ 'opacity-50': !cr.enabled }">
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <template v-if="!crSearch.trim()">
+                      <button type="button" class="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-35 cursor-pointer" :disabled="idx === 0" @click="moveCustomRule(idx, -1)">
+                        <ArrowUp class="h-3.5 w-3.5" />
+                      </button>
+                      <button type="button" class="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-35 cursor-pointer" :disabled="idx === customRules.length - 1" @click="moveCustomRule(idx, 1)">
+                        <ArrowDown class="h-3.5 w-3.5" />
+                      </button>
+                    </template>
+                    <span v-else class="text-[11px] text-slate-400">-</span>
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <button type="button" class="cursor-pointer" title="点击切换置顶/兜底前" @click="toggleCustomRulePosition(cr)">
+                      <Badge :tone="cr.position === 'bottom' ? 'amber' : 'blue'">
+                        {{ cr.position === 'bottom' ? '兜底前' : '置顶' }}
+                      </Badge>
+                    </button>
+                  </td>
+                  <td class="px-3 py-2.5 font-mono text-slate-800 break-all max-w-md">
+                    {{ cr.rule_type }},{{ cr.payload }}<span v-if="cr.no_resolve" class="text-slate-400">,no-resolve</span>
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap"><Badge tone="blue">{{ cr.target }}</Badge></td>
+                  <td class="px-3 py-2.5 text-slate-500 max-w-[180px] truncate" :title="cr.comment">{{ cr.comment || '-' }}</td>
+                  <td class="px-3 py-2.5 whitespace-nowrap">
+                    <button type="button" class="cursor-pointer" @click="toggleCustomRule(cr)">
+                      <Badge :tone="cr.enabled ? 'green' : 'neutral'">{{ cr.enabled ? '启用' : '停用' }}</Badge>
+                    </button>
+                  </td>
+                  <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                    <button type="button" class="btn btn-secondary btn-sm" title="编辑规则" @click="openEditCustomRule(cr)">
+                      <Pencil class="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" class="btn btn-danger btn-sm" title="删除规则" @click="deleteCustomRule(cr)">
+                      <Trash2 class="h-3.5 w-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -1170,7 +1398,9 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="rsModalOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="saveRs">保存</button>
+        <button type="button" class="btn btn-primary" :disabled="savingRs" @click="saveRs">
+          {{ savingRs ? '保存中...' : '保存' }}
+        </button>
       </template>
     </Modal>
 
@@ -1224,7 +1454,60 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="bulkOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="submitBulkRules">开始导入</button>
+        <button type="button" class="btn btn-primary" :disabled="bulkImporting" @click="submitBulkRules">
+          {{ bulkImporting ? '导入中...' : '开始导入' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Edit Custom Rule Modal -->
+    <Modal :open="editCrOpen" title="编辑自定义规则" max-width="max-w-lg" @close="editCrOpen = false">
+      <div class="space-y-3.5">
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">规则类型 *</label>
+            <select v-model="editCrForm.rule_type" class="select w-full">
+              <option v-for="t in ruleTypes" :key="t" :value="t">{{ t }}</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">策略目标 *</label>
+            <input v-model="editCrForm.target" list="rule-target-options" type="text" class="input text-xs" />
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-700">匹配内容 *</label>
+          <input v-model="editCrForm.payload" type="text" class="input font-mono text-xs" />
+        </div>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">位置</label>
+            <select v-model="editCrForm.position" class="select w-full text-xs">
+              <option value="top">置顶（规则集之前）</option>
+              <option value="bottom">兜底前（规则集之后）</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-700">备注</label>
+            <input v-model="editCrForm.comment" type="text" class="input text-xs" placeholder="可选" />
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-5">
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="editCrForm.no_resolve" type="checkbox" class="rounded border-slate-300" />
+            IP 附加 no-resolve
+          </label>
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input v-model="editCrForm.enabled" type="checkbox" class="rounded border-slate-300" />
+            启用此规则
+          </label>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="editCrOpen = false">取消</button>
+        <button type="button" class="btn btn-primary" :disabled="savingCr" @click="saveEditCustomRule">
+          {{ savingCr ? '保存中...' : '保存修改' }}
+        </button>
       </template>
     </Modal>
 

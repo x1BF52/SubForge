@@ -17,6 +17,8 @@ const savingYaml = ref(false);
 
 const modalOpen = ref(false);
 const editingId = ref<string | null>(null);
+const savingGroup = ref(false);
+const savingKw = ref(false);
 
 // Quick keyword tab modal (e.g. 家宽 / 专线 / 低倍率)
 const kwModalOpen = ref(false);
@@ -65,6 +67,7 @@ async function createKeywordTab() {
     return;
   }
   const regex = tokens.map(escapeRegexLiteral).join('|');
+  savingKw.value = true;
   try {
     await api('/api/groups', {
       method: 'POST',
@@ -96,6 +99,8 @@ async function createKeywordTab() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '创建失败', 'error');
+  } finally {
+    savingKw.value = false;
   }
 }
 const form = ref({
@@ -175,7 +180,30 @@ function toggleSource(id: string) {
   else form.value.include_sources.push(id);
 }
 
+function appendStaticProxy(target: string) {
+  const existing = form.value.static_proxies_text
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (existing.includes(target)) return;
+  existing.push(target);
+  form.value.static_proxies_text = existing.join('\n');
+}
+
+async function toggleGroupEnabled(item: ProxyGroupItem) {
+  try {
+    await api(`/api/groups/${item.id}`, { method: 'PUT', body: { enabled: !item.enabled } });
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '切换失败', 'error');
+  }
+}
+
 async function saveGroup() {
+  if (!form.value.name.trim()) {
+    notify('请填写策略组名称', 'error');
+    return;
+  }
   const staticProxies = form.value.static_proxies_text
     .split(/[\r\n,]+/)
     .map((s) => s.trim())
@@ -197,6 +225,7 @@ async function saveGroup() {
     enabled: form.value.enabled,
   };
 
+  savingGroup.value = true;
   try {
     if (editingId.value) {
       await api(`/api/groups/${editingId.value}`, { method: 'PUT', body: payload });
@@ -209,6 +238,8 @@ async function saveGroup() {
     await load();
   } catch (err) {
     notify(err instanceof Error ? err.message : '保存失败', 'error');
+  } finally {
+    savingGroup.value = false;
   }
 }
 
@@ -325,7 +356,62 @@ onMounted(load);
 
     <!-- Groups list -->
     <div v-if="activeTab === 'groups'" class="card overflow-hidden">
-      <div class="overflow-x-auto">
+      <!-- Mobile card list -->
+      <div class="divide-y divide-slate-100 md:hidden">
+        <div v-for="(g, idx) in groups" :key="g.id" class="p-3.5 space-y-2 text-xs" :class="{ 'opacity-55': !g.enabled }">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-sm text-slate-900">{{ g.name }}</span>
+                <Badge tone="blue">{{ g.type }}</Badge>
+                <button type="button" class="cursor-pointer" @click="toggleGroupEnabled(g)">
+                  <Badge :tone="g.enabled ? 'green' : 'neutral'">{{ g.enabled ? '启用' : '停用' }}</Badge>
+                </button>
+              </div>
+              <div v-if="g.static_proxies.length > 0" class="text-[11px] text-slate-600 break-words">
+                固定项：{{ g.static_proxies.join(' / ') }}
+              </div>
+              <div v-if="g.include_all_proxies" class="text-[11px] text-slate-500 break-all">
+                纳入：{{ g.include_sources.length > 0 ? `限定来源 (${g.include_sources.length})` : '全部来源' }}
+                <span v-if="g.filter_regex"> · 匹配 <code class="bg-slate-100 px-1 rounded">{{ g.filter_regex }}</code></span>
+                <span v-if="g.exclude_regex"> · 排除 <code class="bg-slate-100 px-1 rounded">{{ g.exclude_regex }}</code></span>
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center justify-between pt-1 border-t border-slate-100">
+            <div class="flex items-center gap-1">
+              <button
+                type="button"
+                class="rounded border border-slate-200 p-1.5 text-slate-500 disabled:opacity-35 cursor-pointer"
+                :disabled="idx === 0"
+                @click="moveGroup(idx, -1)"
+              >
+                <ArrowUp class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                class="rounded border border-slate-200 p-1.5 text-slate-500 disabled:opacity-35 cursor-pointer"
+                :disabled="idx === groups.length - 1"
+                @click="moveGroup(idx, 1)"
+              >
+                <ArrowDown class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button type="button" class="btn btn-secondary btn-sm" @click="openEdit(g)">
+                <Pencil class="h-3.5 w-3.5" />
+                编辑
+              </button>
+              <button type="button" class="btn btn-danger btn-sm" @click="deleteGroup(g)">
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Desktop table -->
+      <div class="hidden md:block overflow-x-auto">
         <table class="w-full text-left text-xs">
           <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
             <tr>
@@ -333,20 +419,21 @@ onMounted(load);
               <th class="px-3 py-2.5 font-medium">名称</th>
               <th class="px-3 py-2.5 font-medium">类型</th>
               <th class="px-3 py-2.5 font-medium">包含规则</th>
+              <th class="px-3 py-2.5 font-medium">状态</th>
               <th class="px-3 py-2.5 text-right font-medium">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
             <tr v-for="(g, idx) in groups" :key="g.id" :class="{ 'opacity-50': !g.enabled }">
               <td class="px-3 py-2.5 whitespace-nowrap">
-                <button type="button" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer" :disabled="idx === 0" @click="moveGroup(idx, -1)">
+                <button type="button" class="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-35 cursor-pointer" :disabled="idx === 0" @click="moveGroup(idx, -1)">
                   <ArrowUp class="h-3.5 w-3.5" />
                 </button>
-                <button type="button" class="p-1 text-slate-400 hover:text-slate-700 cursor-pointer" :disabled="idx === groups.length - 1" @click="moveGroup(idx, 1)">
+                <button type="button" class="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-35 cursor-pointer" :disabled="idx === groups.length - 1" @click="moveGroup(idx, 1)">
                   <ArrowDown class="h-3.5 w-3.5" />
                 </button>
               </td>
-              <td class="px-3 py-2.5 font-medium text-slate-800">{{ g.name }}</td>
+              <td class="px-3 py-2.5 font-medium text-slate-800 whitespace-nowrap">{{ g.name }}</td>
               <td class="px-3 py-2.5"><Badge tone="blue">{{ g.type }}</Badge></td>
               <td class="px-3 py-2.5 text-slate-600 space-y-0.5">
                 <div v-if="g.static_proxies.length > 0" class="truncate max-w-md">
@@ -359,6 +446,11 @@ onMounted(load);
                   <span v-if="g.filter_regex"> · 匹配 <code class="bg-slate-100 px-1 rounded">{{ g.filter_regex }}</code></span>
                   <span v-if="g.exclude_regex"> · 排除 <code class="bg-slate-100 px-1 rounded">{{ g.exclude_regex }}</code></span>
                 </div>
+              </td>
+              <td class="px-3 py-2.5">
+                <button type="button" class="cursor-pointer" @click="toggleGroupEnabled(g)">
+                  <Badge :tone="g.enabled ? 'green' : 'neutral'">{{ g.enabled ? '启用' : '停用' }}</Badge>
+                </button>
               </td>
               <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
                 <button type="button" class="btn btn-secondary btn-sm" @click="openEdit(g)">
@@ -416,6 +508,18 @@ onMounted(load);
             class="input text-xs"
             placeholder="♻️ 自动选择&#10;🇭🇰 香港节点&#10;DIRECT"
           />
+          <div class="mt-1.5 flex flex-wrap gap-1">
+            <span class="text-[11px] text-slate-400 mr-0.5 self-center">点击快速追加：</span>
+            <button
+              v-for="opt in ['DIRECT', 'REJECT', ...groups.filter((g) => g.id !== editingId).map((g) => g.name)]"
+              :key="opt"
+              type="button"
+              class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+              @click="appendStaticProxy(opt)"
+            >
+              + {{ opt }}
+            </button>
+          </div>
         </div>
 
         <label class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
@@ -510,7 +614,9 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="modalOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="saveGroup">保存</button>
+        <button type="button" class="btn btn-primary" :disabled="savingGroup" @click="saveGroup">
+          {{ savingGroup ? '保存中...' : '保存' }}
+        </button>
       </template>
     </Modal>
 
@@ -571,7 +677,9 @@ onMounted(load);
       </div>
       <template #footer>
         <button type="button" class="btn btn-secondary" @click="kwModalOpen = false">取消</button>
-        <button type="button" class="btn btn-primary" @click="createKeywordTab">创建选项卡</button>
+        <button type="button" class="btn btn-primary" :disabled="savingKw" @click="createKeywordTab">
+          {{ savingKw ? '创建中...' : '创建选项卡' }}
+        </button>
       </template>
     </Modal>
   </div>

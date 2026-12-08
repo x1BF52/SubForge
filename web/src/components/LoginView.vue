@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
-import { Lock, ShieldCheck } from 'lucide-vue-next';
+import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-vue-next';
 import { api } from '../api';
 
 const props = defineProps<{
@@ -14,6 +14,7 @@ const emit = defineEmits<{
 const setupToken = ref('');
 const password = ref('');
 const confirmPassword = ref('');
+const showPassword = ref(false);
 const remember = ref(true);
 const loading = ref(false);
 const errorMsg = ref('');
@@ -22,7 +23,7 @@ async function submit() {
   errorMsg.value = '';
   if (!props.configured) {
     if (!setupToken.value.trim()) {
-      errorMsg.value = '请输入容器启动日志中打印的初始化口令 (Setup Token)';
+      errorMsg.value = '请输入启动日志中打印的初始化口令 (Setup Token)';
       return;
     }
     if (password.value.length < 6) {
@@ -58,10 +59,10 @@ async function submit() {
 </script>
 
 <template>
-  <div class="flex min-h-screen items-center justify-center bg-slate-50 px-4">
-    <div class="card w-full max-w-sm p-7">
+  <div class="flex min-h-dvh items-center justify-center bg-slate-50 px-4 py-8">
+    <div class="card w-full max-w-sm p-6 sm:p-7">
       <div class="mb-6 flex items-center gap-3">
-        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-blue-50 text-blue-600 border border-blue-100">
+        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-blue-50 text-blue-600 border border-blue-100 shrink-0">
           <ShieldCheck v-if="!configured" class="h-5 w-5" />
           <Lock v-else class="h-5 w-5" />
         </div>
@@ -82,9 +83,10 @@ async function submit() {
             v-model="setupToken"
             type="text"
             class="input font-mono text-xs"
+            autocomplete="one-time-code"
             required
             autofocus
-            placeholder="查看 docker logs subforge 获取"
+            placeholder="查看服务启动日志获取"
           />
           <p class="mt-1 text-[11px] text-slate-400">
             防止未初始化期间被公网抢先接管；也可在 .env 直接设置 ADMIN_PASSWORD。
@@ -95,22 +97,33 @@ async function submit() {
           <label class="mb-1.5 block text-xs font-medium text-slate-700">
             {{ configured ? '管理员密码' : '设置管理员密码（至少 6 位）' }}
           </label>
-          <input
-            v-model="password"
-            type="password"
-            class="input"
-            autocomplete="current-password"
-            required
-            autofocus
-            placeholder="请输入密码"
-          />
+          <div class="relative">
+            <input
+              v-model="password"
+              :type="showPassword ? 'text' : 'password'"
+              class="input pr-10"
+              :autocomplete="configured ? 'current-password' : 'new-password'"
+              :autofocus="configured"
+              required
+              placeholder="请输入密码"
+            />
+            <button
+              type="button"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+              @click="showPassword = !showPassword"
+            >
+              <EyeOff v-if="showPassword" class="h-4 w-4" />
+              <Eye v-else class="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div v-if="!configured">
           <label class="mb-1.5 block text-xs font-medium text-slate-700">确认密码</label>
           <input
             v-model="confirmPassword"
-            type="password"
+            :type="showPassword ? 'text' : 'password'"
             class="input"
             autocomplete="new-password"
             required

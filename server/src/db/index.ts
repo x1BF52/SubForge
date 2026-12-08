@@ -520,7 +520,7 @@ function mapChainProxy(row: Record<string, unknown>): ChainProxyRecord {
 
 export function listRulesets(): RulesetRecord[] {
   const rows = getDb()
-    .prepare('SELECT * FROM rulesets ORDER BY sort_order ASC, created_at ASC')
+    .prepare('SELECT * FROM rulesets ORDER BY flow_order ASC, sort_order ASC, created_at ASC')
     .all() as Record<string, unknown>[];
   return rows.map(mapRuleset);
 }

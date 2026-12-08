@@ -102,8 +102,12 @@ async function handleRestoreFile(e: Event) {
 
 async function clearLogs() {
   if (!confirm('确定清空所有订阅拉取审计日志？')) return;
-  await api('/api/system/logs', { method: 'DELETE' });
-  notify('审计日志已清空');
+  try {
+    await api('/api/system/logs', { method: 'DELETE' });
+    notify('审计日志已清空');
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '清空失败', 'error');
+  }
 }
 
 onMounted(load);
@@ -170,15 +174,15 @@ onMounted(load);
         <div class="grid gap-3 sm:grid-cols-3">
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">当前密码</label>
-            <input v-model="pwdForm.currentPassword" type="password" class="input" required />
+            <input v-model="pwdForm.currentPassword" type="password" autocomplete="current-password" class="input" required />
           </div>
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">新密码（至少 6 位）</label>
-            <input v-model="pwdForm.newPassword" type="password" class="input" required />
+            <input v-model="pwdForm.newPassword" type="password" autocomplete="new-password" class="input" required />
           </div>
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-700">确认新密码</label>
-            <input v-model="pwdForm.confirmPassword" type="password" class="input" required />
+            <input v-model="pwdForm.confirmPassword" type="password" autocomplete="new-password" class="input" required />
           </div>
         </div>
         <button type="submit" class="btn btn-secondary btn-sm" :disabled="changingPwd">

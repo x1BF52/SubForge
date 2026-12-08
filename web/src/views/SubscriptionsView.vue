@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { inject, onMounted, ref } from 'vue';
+import { computed, inject, onMounted, ref } from 'vue';
 import { Eye, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
 import { api, formatBytes, formatExpire, formatTime } from '../api';
 import Badge from '../components/Badge.vue';
@@ -38,12 +38,25 @@ const form = ref({
 
 const previewOpen = ref(false);
 const previewTitle = ref('');
+const previewSearch = ref('');
 const previewData = ref<{
   rawCount: number;
   filteredCount: number;
   protocolCounts: Record<string, number>;
   nodes: { originalName: string; name: string; type: string; server: string; port: number }[];
 } | null>(null);
+
+const filteredPreviewNodes = computed(() => {
+  if (!previewData.value) return [];
+  const q = previewSearch.value.trim().toLowerCase();
+  if (!q) return previewData.value.nodes;
+  return previewData.value.nodes.filter(
+    (n) =>
+      n.name.toLowerCase().includes(q) ||
+      n.type.toLowerCase().includes(q) ||
+      n.server.toLowerCase().includes(q),
+  );
+});
 
 async function load() {
   loading.value = true;
@@ -119,6 +132,10 @@ function removeRenameRule(idx: number) {
 }
 
 async function save() {
+  if (!form.value.name.trim() || !form.value.url.trim()) {
+    notify('请填写机场名称和订阅链接', 'error');
+    return;
+  }
   saving.value = true;
   try {
     const payload = {
@@ -218,8 +235,22 @@ async function remove(item: SubscriptionItem) {
   }
 }
 
+async function toggleEnabled(item: SubscriptionItem) {
+  try {
+    await api(`/api/subscriptions/${item.id}`, {
+      method: 'PUT',
+      body: { enabled: !item.enabled },
+    });
+    notify(item.enabled ? `已停用「${item.name}」` : `已启用「${item.name}」`);
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '操作失败', 'error');
+  }
+}
+
 async function openPreview(item: SubscriptionItem) {
   previewTitle.value = `${item.name} · 清洗后节点预览`;
+  previewSearch.value = '';
   previewOpen.value = true;
   previewData.value = null;
   try {
@@ -269,10 +300,17 @@ onMounted(load);
           <div class="min-w-0 flex-1 space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-semibold text-sm text-slate-900">{{ item.name }}</span>
-              <Badge v-if="!item.enabled" tone="neutral">已停用</Badge>
-              <Badge v-else-if="item.last_status === 'ok'" tone="green">同步正常</Badge>
-              <Badge v-else-if="item.last_status === 'error'" tone="red">拉取失败</Badge>
-              <Badge v-else tone="amber">待同步</Badge>
+              <button
+                type="button"
+                class="cursor-pointer"
+                :title="item.enabled ? '点击停用此机场' : '点击启用此机场'"
+                @click="toggleEnabled(item)"
+              >
+                <Badge v-if="!item.enabled" tone="neutral">已停用</Badge>
+                <Badge v-else-if="item.last_status === 'ok'" tone="green">同步正常</Badge>
+                <Badge v-else-if="item.last_status === 'error'" tone="red">拉取失败</Badge>
+                <Badge v-else tone="amber">待同步</Badge>
+              </button>
               <Badge v-if="item.prefix" tone="blue">前缀: {{ item.prefix }}</Badge>
               <Badge v-if="item.auto_group" tone="neutral">
                 独立选项卡: {{ item.auto_group_name || `✈️ ${item.name}` }} ({{ item.auto_group_type }})
@@ -292,24 +330,24 @@ onMounted(load);
             </div>
           </div>
 
-          <div class="flex items-center gap-1.5 shrink-0">
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0 w-full sm:w-auto pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
             <button
               type="button"
-              class="btn btn-secondary btn-sm"
+              class="btn btn-secondary btn-sm flex-1 sm:flex-none"
               :disabled="syncingId === item.id"
               @click="syncOne(item)"
             >
               <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingId === item.id }" />
               同步
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" @click="openPreview(item)">
+            <button type="button" class="btn btn-secondary btn-sm flex-1 sm:flex-none" @click="openPreview(item)">
               <Eye class="h-3.5 w-3.5" />
               节点
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" @click="openEdit(item)">
+            <button type="button" class="btn btn-secondary btn-sm" title="编辑机场" @click="openEdit(item)">
               <Pencil class="h-3.5 w-3.5" />
             </button>
-            <button type="button" class="btn btn-danger btn-sm" @click="remove(item)">
+            <button type="button" class="btn btn-danger btn-sm" title="删除机场" @click="remove(item)">
               <Trash2 class="h-3.5 w-3.5" />
             </button>
           </div>
@@ -386,23 +424,29 @@ onMounted(load);
           <div v-if="form.rename_rules.length === 0" class="text-[11px] text-slate-400">
             未配置重命名规则（可选，如去除倍率/地区英文转中文）
           </div>
-          <div v-for="(rule, idx) in form.rename_rules" :key="idx" class="flex items-center gap-2">
+          <div
+            v-for="(rule, idx) in form.rename_rules"
+            :key="idx"
+            class="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg sm:rounded-none border sm:border-0 border-slate-200 p-2 sm:p-0 bg-slate-50/50 sm:bg-transparent"
+          >
             <input
               v-model="rule.pattern"
               type="text"
               class="input font-mono text-xs"
               placeholder="匹配正则，如 Hong Kong"
             />
-            <span class="text-xs text-slate-400 shrink-0">→</span>
-            <input
-              v-model="rule.replacement"
-              type="text"
-              class="input text-xs"
-              placeholder="替换为（留空表示删除）"
-            />
-            <button type="button" class="btn btn-danger btn-sm shrink-0" @click="removeRenameRule(idx)">
-              <Trash2 class="h-3.5 w-3.5" />
-            </button>
+            <span class="hidden sm:inline text-xs text-slate-400 shrink-0">→</span>
+            <div class="flex items-center gap-2 flex-1">
+              <input
+                v-model="rule.replacement"
+                type="text"
+                class="input text-xs flex-1"
+                placeholder="替换为（留空表示删除）"
+              />
+              <button type="button" class="btn btn-danger btn-sm shrink-0" @click="removeRenameRule(idx)">
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </div>
 
@@ -469,16 +513,36 @@ onMounted(load);
     <!-- Node Preview Modal -->
     <Modal :open="previewOpen" :title="previewTitle" max-width="max-w-3xl" @close="previewOpen = false">
       <div v-if="!previewData" class="py-8 text-center text-sm text-slate-400">加载中...</div>
-      <div v-else class="space-y-4">
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <Badge tone="blue">保留 {{ previewData.filteredCount }} / 原始 {{ previewData.rawCount }}</Badge>
-          <Badge v-for="(cnt, proto) in previewData.protocolCounts" :key="proto" tone="neutral">
-            {{ proto }}: {{ cnt }}
-          </Badge>
+      <div v-else class="space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <Badge tone="blue">保留 {{ previewData.filteredCount }} / 原始 {{ previewData.rawCount }}</Badge>
+            <Badge v-for="(cnt, proto) in previewData.protocolCounts" :key="proto" tone="neutral">
+              {{ proto }}: {{ cnt }}
+            </Badge>
+          </div>
+          <input
+            v-model="previewSearch"
+            type="text"
+            class="input w-full sm:w-52 py-1.5 text-xs"
+            placeholder="搜索节点名 / 协议 / 地址..."
+          />
         </div>
 
-        <div class="max-h-[55vh] overflow-y-auto rounded-lg border border-slate-200">
-          <table class="w-full text-left text-xs">
+        <div class="max-h-[55vh] overflow-auto rounded-lg border border-slate-200">
+          <!-- Mobile list -->
+          <div class="divide-y divide-slate-100 sm:hidden">
+            <div v-for="(n, idx) in filteredPreviewNodes" :key="idx" class="px-3 py-2.5 space-y-1 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-medium text-slate-800 break-words">{{ idx + 1 }}. {{ n.name }}</span>
+                <Badge tone="neutral" class="shrink-0">{{ n.type }}</Badge>
+              </div>
+              <div class="font-mono text-[11px] text-slate-400 break-all">{{ n.server }}:{{ n.port }}</div>
+            </div>
+          </div>
+
+          <!-- Desktop table -->
+          <table class="hidden sm:table w-full text-left text-xs">
             <thead class="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
               <tr>
                 <th class="px-3 py-2 font-medium">#</th>
@@ -488,7 +552,7 @@ onMounted(load);
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-              <tr v-for="(n, idx) in previewData.nodes" :key="idx">
+              <tr v-for="(n, idx) in filteredPreviewNodes" :key="idx">
                 <td class="px-3 py-2 text-slate-400">{{ idx + 1 }}</td>
                 <td class="px-3 py-2 font-medium text-slate-800">{{ n.name }}</td>
                 <td class="px-3 py-2"><Badge tone="neutral">{{ n.type }}</Badge></td>
