@@ -31,7 +31,7 @@ const form = ref({
   udp_override: 'inherit' as 'inherit' | 'true' | 'false',
   skip_cert_override: 'inherit' as 'inherit' | 'true' | 'false',
   auto_group: true,
-  auto_group_type: 'select' as 'select' | 'url-test' | 'fallback',
+  auto_group_type: 'select' as 'select' | 'url-test' | 'fallback' | 'load-balance',
   auto_group_name: '',
   auto_exclude_expired: true,
   syncNow: true,
@@ -118,7 +118,7 @@ function openEdit(item: SubscriptionItem) {
     udp_override: item.udp_override,
     skip_cert_override: item.skip_cert_override,
     auto_group: item.auto_group ?? true,
-    auto_group_type: (item.auto_group_type === 'load-balance' ? 'select' : item.auto_group_type) || 'select',
+    auto_group_type: item.auto_group_type || 'select',
     auto_group_name: item.auto_group_name || '',
     auto_exclude_expired: item.auto_exclude_expired !== false,
     syncNow: false,
@@ -260,6 +260,7 @@ async function openPreview(item: SubscriptionItem) {
   try {
     previewData.value = await api(`/api/subscriptions/${item.id}/nodes`);
   } catch (err) {
+    previewOpen.value = false;
     notify(err instanceof Error ? err.message : '预览失败', 'error');
   }
 }
@@ -492,6 +493,7 @@ onMounted(load);
                 <option value="select">手动选择 (select)</option>
                 <option value="url-test">自动测速 (url-test)</option>
                 <option value="fallback">故障转移 (fallback)</option>
+                <option value="load-balance">负载均衡 (load-balance)</option>
               </select>
             </div>
           </div>

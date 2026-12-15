@@ -35,7 +35,7 @@ COPY --from=builder /build/server/node_modules ./server/node_modules
 COPY --from=builder /build/server/dist ./server/dist
 COPY --from=builder /build/web/dist ./web/dist
 
-RUN mkdir -p /app/data && chown -R node:node /app
+RUN mkdir -p /app/data && chown node:node /app/data
 
 USER node
 

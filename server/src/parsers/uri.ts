@@ -141,13 +141,16 @@ function parseVmess(uri: string): ProxyNode | null {
   const net = String(json.net || 'tcp').toLowerCase();
   const tls = String(json.tls || '').toLowerCase() === 'tls';
 
+  const rawAid = Number(json.aid ?? 0);
+  const alterId = Number.isInteger(rawAid) && rawAid >= 0 ? rawAid : 0;
+
   const node: ProxyNode = {
     name,
     type: 'vmess',
     server,
     port,
     uuid,
-    alterId: Number(json.aid || 0),
+    alterId,
     cipher: String(json.scy || 'auto'),
     udp: true,
     tls,
@@ -395,7 +398,7 @@ function parseTuic(uri: string): ProxyNode | null {
   const password = safeDecodeURIComponent(url.password);
   const server = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port || 443);
-  if (!uuid || !server || !port) return null;
+  if (!uuid || !password || !server || !port) return null;
 
   const p = url.searchParams;
   const name = safeDecodeURIComponent(url.hash.slice(1)) || `${server}:${port}`;
@@ -463,9 +466,13 @@ function parseWireguard(uri: string): ProxyNode | null {
   const publicKey = (p.get('publickey') || p.get('public-key') || '').trim();
   if (!publicKey) return null;
   const name = safeDecodeURIComponent(url.hash.slice(1)) || `${server}:${port}`;
-  const address = (p.get('address') || '').split(',').map((s) => s.trim());
+  const address = (p.get('address') || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   const ipv4 = address.find((a) => !a.includes(':'))?.split('/')[0];
   const ipv6 = address.find((a) => a.includes(':'))?.split('/')[0];
+  if (!ipv4 && !ipv6) return null;
 
   const node: ProxyNode = {
     name,
@@ -481,7 +488,12 @@ function parseWireguard(uri: string): ProxyNode | null {
   if (p.get('presharedkey') || p.get('preshared-key')) {
     node['pre-shared-key'] = p.get('presharedkey') || p.get('preshared-key');
   }
-  if (p.get('mtu')) node.mtu = Number(p.get('mtu'));
+  if (p.get('mtu')) {
+    const mtu = Number(p.get('mtu'));
+    if (Number.isInteger(mtu) && mtu >= 1280 && mtu <= 9000) {
+      node.mtu = mtu;
+    }
+  }
   const reserved = p.get('reserved');
   if (reserved) {
     const nums = reserved.split(',').map((n) => Number(n.trim())).filter((n) => !Number.isNaN(n));

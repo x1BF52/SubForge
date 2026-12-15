@@ -75,9 +75,10 @@ export function getOrBuildProfileCache(
     return existing;
   }
 
+  const startVersion = configVersion;
   const composed = builder();
   const entry: CachedProfileEntry = {
-    version: configVersion,
+    version: startVersion,
     expiresAt: composed.nextExpireAt ?? null,
     nodeCount: composed.activeNodes.length,
     ruleCount: composed.ruleCount,
@@ -87,10 +88,13 @@ export function getOrBuildProfileCache(
     base64: packPayload(composed.base64),
   };
 
-  if (profileCache.size >= MAX_CACHED_PROFILES) {
-    const oldest = profileCache.keys().next().value;
-    if (oldest) profileCache.delete(oldest);
+  // Only store if no config mutation invalidated the cache while building
+  if (configVersion === startVersion) {
+    if (profileCache.size >= MAX_CACHED_PROFILES) {
+      const oldest = profileCache.keys().next().value;
+      if (oldest) profileCache.delete(oldest);
+    }
+    profileCache.set(profileId, entry);
   }
-  profileCache.set(profileId, entry);
   return entry;
 }

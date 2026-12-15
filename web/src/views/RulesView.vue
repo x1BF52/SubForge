@@ -182,6 +182,7 @@ async function load() {
     customRules.value = crRes.items;
     groups.value = gRes.items;
     profiles.value = pRes.items;
+    const prevProfileId = selectedProfileId.value;
     if (
       pRes.items.length > 0 &&
       (!selectedProfileId.value || !pRes.items.some((p) => p.id === selectedProfileId.value))
@@ -190,7 +191,8 @@ async function load() {
     } else if (pRes.items.length === 0) {
       selectedProfileId.value = '';
     }
-    if (selectedProfileId.value) {
+    // Only invoke loadPipeline here if selectedProfileId didn't change (watch handles changes)
+    if (selectedProfileId.value && selectedProfileId.value === prevProfileId) {
       await loadPipeline();
     }
   } catch (err) {
@@ -198,24 +200,36 @@ async function load() {
   }
 }
 
+let pipelineReqSeq = 0;
+
 async function loadPipeline() {
-  if (!selectedProfileId.value) return;
+  const targetId = selectedProfileId.value;
+  if (!targetId) {
+    pipelineStages.value = [];
+    pipelineStats.value = { totalEffectiveRules: 0, totalShadowedRules: 0 };
+    return;
+  }
+  const reqId = ++pipelineReqSeq;
   pipelineLoading.value = true;
   try {
     const res = await api<{
       stages: RulePipelineStage[];
       totalEffectiveRules: number;
       totalShadowedRules: number;
-    }>(`/api/profiles/${selectedProfileId.value}/rule-pipeline`);
+    }>(`/api/profiles/${targetId}/rule-pipeline`);
+    if (reqId !== pipelineReqSeq) return;
     pipelineStages.value = res.stages;
     pipelineStats.value = {
       totalEffectiveRules: res.totalEffectiveRules,
       totalShadowedRules: res.totalShadowedRules,
     };
   } catch (err) {
+    if (reqId !== pipelineReqSeq) return;
     notify(err instanceof Error ? err.message : '加载规则流水线失败', 'error');
   } finally {
-    pipelineLoading.value = false;
+    if (reqId === pipelineReqSeq) {
+      pipelineLoading.value = false;
+    }
   }
 }
 
@@ -415,6 +429,7 @@ async function openPreviewRs(item: RulesetItem) {
   try {
     previewRules.value = await api(`/api/rulesets/${item.id}/preview?limit=300`);
   } catch (err) {
+    previewOpen.value = false;
     notify(err instanceof Error ? err.message : '预览失败', 'error');
   }
 }

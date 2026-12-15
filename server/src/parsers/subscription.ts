@@ -39,7 +39,10 @@ function isValidProxyNode(item: unknown): item is ProxyNode {
     obj.type.trim().length > 0 &&
     typeof obj.server === 'string' &&
     obj.server.trim().length > 0 &&
-    (typeof obj.port === 'number' || (typeof obj.port === 'string' && Number(obj.port) > 0))
+    (() => {
+      const p = Number(obj.port);
+      return Number.isInteger(p) && p >= 1 && p <= 65535;
+    })()
   );
 }
 

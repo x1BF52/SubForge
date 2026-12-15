@@ -149,7 +149,13 @@ export function normalizeRuleEntry(
   const commaParts = splitRuleFields(line);
   const firstUpper = (commaParts[0] || '').toUpperCase();
   if (commaParts.length >= 2 && KNOWN_RULE_TYPES.has(firstUpper)) {
-    const payload = commaParts[1];
+    const isRegexRule =
+      firstUpper === 'DOMAIN-REGEX' ||
+      firstUpper === 'PROCESS-NAME-REGEX' ||
+      firstUpper === 'PROCESS-PATH-REGEX';
+    const payload = isRegexRule
+      ? line.slice(line.indexOf(',') + 1).trim()
+      : commaParts[1];
     if (!payload || /[\r\n]/.test(payload)) return null;
     if (LOGIC_RULE_TYPES.has(firstUpper) && !isBalancedParentheses(payload)) return null;
     if (firstUpper === 'IP-CIDR' && !isValidCidr(payload, 4)) return null;

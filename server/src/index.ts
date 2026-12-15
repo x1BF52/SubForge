@@ -187,7 +187,9 @@ export function createApp(): Hono {
       return c.text('Not Found', 404);
     }
 
-    const isHashedAsset = realRel.startsWith(`assets${path.sep}`);
+    const isHashedAsset =
+      realRel.startsWith(`assets${path.sep}`) &&
+      /-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/i.test(path.basename(realRel));
     const cacheControl =
       ext === '.html'
         ? 'no-cache'

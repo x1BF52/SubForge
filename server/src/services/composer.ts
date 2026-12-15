@@ -255,6 +255,10 @@ function breakAllReferenceCycles(
   }
 }
 
+function normalizeExpireMs(expire: number): number {
+  return expire > 1e12 ? expire : expire * 1000;
+}
+
 export function getSubscriptionUnavailableReason(
   sub: SubscriptionRecord,
   nowMs = Date.now(),
@@ -262,7 +266,7 @@ export function getSubscriptionUnavailableReason(
   if (sub.auto_exclude_expired === false) return null;
   const ui = sub.userinfo;
   if (!ui) return null;
-  if (ui.expire && ui.expire > 0 && ui.expire * 1000 <= nowMs) {
+  if (ui.expire && ui.expire > 0 && normalizeExpireMs(ui.expire) <= nowMs) {
     return 'expired';
   }
   if (ui.total && ui.total > 0 && (ui.upload || 0) + (ui.download || 0) >= ui.total) {
@@ -304,7 +308,7 @@ export function composeProfile(
     }
     activeSubs.push(sub);
     if (sub.auto_exclude_expired !== false && sub.userinfo?.expire && sub.userinfo.expire > 0) {
-      const expMs = sub.userinfo.expire * 1000;
+      const expMs = normalizeExpireMs(sub.userinfo.expire);
       if (expMs > nowMs && (nextExpireAt === null || expMs < nextExpireAt)) {
         nextExpireAt = expMs;
       }

@@ -319,7 +319,7 @@ function openEditToken(t: ProfileTokenItem) {
   tokenForm.value = {
     name: t.name,
     profile_id: t.profile_id,
-    custom_token: t.token,
+    custom_token: '',
     enabled: t.enabled,
     expires_local: toDatetimeLocalValue(t.expires_at),
     note: t.note,
@@ -415,7 +415,11 @@ async function deleteManagedToken(t: ProfileTokenItem) {
 
 async function copyManagedTokenUrl(t: ProfileTokenItem, mode: 'path' | 'query') {
   const ok = await copyToClipboard(buildManagedTokenUrl(t, mode, 'mihomo'));
-  if (ok) notify(mode === 'query' ? '已复制短链接 (/sub?token=...)' : '已复制 Mihomo 订阅链接');
+  if (ok) {
+    notify(mode === 'query' ? '已复制短链接 (/sub?token=...)' : '已复制 Mihomo 订阅链接');
+  } else {
+    notify('复制失败，请手动选中链接复制', 'error');
+  }
 }
 
 function openManagedTokenQr(t: ProfileTokenItem) {
@@ -484,7 +488,11 @@ async function resetToken(p: ProfileItem) {
 
 async function copyLink(p: ProfileItem, format: 'mihomo' | 'base64') {
   const ok = await copyToClipboard(buildSubUrl(p, format));
-  if (ok) notify(format === 'mihomo' ? '已复制 Mihomo 订阅链接' : '已复制 Base64 订阅链接');
+  if (ok) {
+    notify(format === 'mihomo' ? '已复制 Mihomo 订阅链接' : '已复制 Base64 订阅链接');
+  } else {
+    notify('复制失败，请手动选中链接复制', 'error');
+  }
 }
 
 function openQr(p: ProfileItem) {
@@ -502,6 +510,7 @@ async function openPreview(p: ProfileItem) {
   try {
     previewData.value = await api(`/api/profiles/${p.id}/preview`);
   } catch (err) {
+    previewOpen.value = false;
     notify(err instanceof Error ? err.message : '预览失败', 'error');
   }
 }

@@ -1,3 +1,7 @@
+<script lang="ts">
+const activeModalLocks = new Set<symbol>();
+</script>
+
 <script setup lang="ts">
 import { onMounted, onUnmounted, watch } from 'vue';
 import { X } from 'lucide-vue-next';
@@ -12,23 +16,15 @@ const emit = defineEmits<{
   close: [];
 }>();
 
-let lockedBySelf = false;
+const lockToken = Symbol('modal-lock');
 
 function updateBodyLock(shouldLock: boolean) {
-  const count = Number(document.body.dataset.modalLockCount || '0');
-  if (shouldLock && !lockedBySelf) {
-    lockedBySelf = true;
-    const next = count + 1;
-    document.body.dataset.modalLockCount = String(next);
-    document.body.style.overflow = 'hidden';
-  } else if (!shouldLock && lockedBySelf) {
-    lockedBySelf = false;
-    const next = Math.max(0, count - 1);
-    document.body.dataset.modalLockCount = String(next);
-    if (next === 0) {
-      document.body.style.overflow = '';
-    }
+  if (shouldLock) {
+    activeModalLocks.add(lockToken);
+  } else {
+    activeModalLocks.delete(lockToken);
   }
+  document.body.style.overflow = activeModalLocks.size > 0 ? 'hidden' : '';
 }
 
 function onKeydown(e: KeyboardEvent) {

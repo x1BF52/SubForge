@@ -274,4 +274,54 @@ custom_proxy_group=全球直连\`select\`[]DIRECT
     );
     assert.ok(cnIdx >= 0 && nonStdIdx > cnIdx);
   });
+
+  it('rejects invalid ports/URIs and preserves commas in regex rules', () => {
+    // Reject port 0, negative, float, >65535, and NaN in subscription YAML
+    const dirtyYaml = `
+proxies:
+  - { name: valid, type: trojan, server: ok.example, port: 443, password: p }
+  - { name: zero, type: trojan, server: z.example, port: 0, password: p }
+  - { name: neg, type: trojan, server: n.example, port: -1, password: p }
+  - { name: big, type: trojan, server: b.example, port: 70000, password: p }
+  - { name: float, type: trojan, server: f.example, port: 443.5, password: p }
+  - { name: nan, type: trojan, server: x.example, port: .nan, password: p }
+`;
+    const subNodes = parseSubscriptionContent(dirtyYaml).nodes;
+    assert.deepEqual(
+      subNodes.map((n) => n.name),
+      ['valid'],
+    );
+
+    // Preserve commas inside regex quantifiers when normalizing rulesets
+    const rsText = `
+payload:
+  - 'DOMAIN-REGEX,^a{1,3}\\.example\\.com$'
+  - 'PROCESS-NAME-REGEX,^app[0-9]{1,2}\\.exe$'
+`;
+    const normalized = parseRulesetContent(rsText, 'classical');
+    assert.deepEqual(normalized, [
+      'DOMAIN-REGEX,^a{1,3}\\.example\\.com$',
+      'PROCESS-NAME-REGEX,^app[0-9]{1,2}\\.exe$',
+    ]);
+
+    // URI boundary validation: vmess bad aid, tuic missing password, wireguard missing address / bad mtu
+    const badAidVmess =
+      'vmess://' +
+      Buffer.from(
+        JSON.stringify({ v: '2', ps: 'vm', add: '1.2.3.4', port: '443', id: 'u1', aid: 'abc' }),
+      ).toString('base64');
+    const vmNode = parseProxyUri(badAidVmess);
+    assert.equal(vmNode?.alterId, 0);
+
+    assert.equal(parseProxyUri('tuic://uuid-only@tuic.example:443#NoPass'), null);
+    assert.equal(
+      parseProxyUri('wireguard://privKey@wg.example:51820/?publickey=pubKey#NoAddr'),
+      null,
+    );
+    const wgBadMtu = parseProxyUri(
+      'wireguard://privKey@wg.example:51820/?publickey=pubKey&address=10.0.0.2/32&mtu=abc#BadMtu',
+    );
+    assert.ok(wgBadMtu);
+    assert.equal(wgBadMtu.mtu, undefined);
+  });
 });

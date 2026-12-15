@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import QRCode from 'qrcode';
 import { Check, Copy, ExternalLink } from 'lucide-vue-next';
 import { copyToClipboard } from '../api';
@@ -22,17 +22,25 @@ const emit = defineEmits<{ close: [] }>();
 const activeTab = ref<'mihomo' | 'base64'>('mihomo');
 const qrDataUrl = ref('');
 const copied = ref(false);
+let qrReqSeq = 0;
+let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function renderQr() {
+  const reqId = ++qrReqSeq;
   const url = activeTab.value === 'mihomo' ? props.mihomoUrl : props.base64Url;
   if (!url) {
     qrDataUrl.value = '';
     return;
   }
   try {
-    qrDataUrl.value = await QRCode.toDataURL(url, { width: 220, margin: 2 });
+    const dataUrl = await QRCode.toDataURL(url, { width: 220, margin: 2 });
+    if (reqId === qrReqSeq) {
+      qrDataUrl.value = dataUrl;
+    }
   } catch {
-    qrDataUrl.value = '';
+    if (reqId === qrReqSeq) {
+      qrDataUrl.value = '';
+    }
   }
 }
 
@@ -48,9 +56,17 @@ async function handleCopy() {
   const url = activeTab.value === 'mihomo' ? props.mihomoUrl : props.base64Url;
   if (await copyToClipboard(url)) {
     copied.value = true;
-    setTimeout(() => (copied.value = false), 1500);
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copied.value = false;
+      copiedTimer = null;
+    }, 1500);
   }
 }
+
+onUnmounted(() => {
+  if (copiedTimer) clearTimeout(copiedTimer);
+});
 </script>
 
 <template>

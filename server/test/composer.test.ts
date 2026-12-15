@@ -657,5 +657,11 @@ describe('Mihomo Composer Engine', () => {
     ctx.subscriptions[1].auto_exclude_expired = false;
     const composed2 = composeProfile(makeProfile({ include_custom_nodes: false, include_chains: false }), ctx);
     assert.ok(composed2.activeNodes.some((n) => n.proxy.name === '[EXP] EXPIRED 1'));
+
+    // Millisecond expire timestamp (13-digit) is also handled properly
+    ctx.subscriptions[1].auto_exclude_expired = true;
+    ctx.subscriptions[1].userinfo = { upload: 10, download: 10, total: 1000, expire: Date.now() - 60_000 };
+    const composed3 = composeProfile(makeProfile({ include_custom_nodes: false, include_chains: false }), ctx);
+    assert.ok(!composed3.activeNodes.some((n) => n.proxy.name === '[EXP] EXPIRED 1'));
   });
 });

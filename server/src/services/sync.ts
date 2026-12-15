@@ -65,7 +65,9 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
 
     const parsedUserinfo = parseUserinfoHeader(res.headers['subscription-userinfo']);
     const mergedUserinfo =
-      Object.keys(parsedUserinfo).length > 0 ? parsedUserinfo : sub.userinfo;
+      Object.keys(parsedUserinfo).length > 0
+        ? { ...(sub.userinfo || {}), ...parsedUserinfo }
+        : sub.userinfo;
 
     getDb()
       .prepare(`

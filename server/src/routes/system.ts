@@ -143,6 +143,7 @@ systemRoutes.get('/backup', (c) => {
     custom_rules: getDb().prepare('SELECT * FROM custom_rules').all(),
     proxy_groups: getDb().prepare('SELECT * FROM proxy_groups').all(),
     profiles: getDb().prepare('SELECT * FROM profiles').all(),
+    profile_tokens: getDb().prepare('SELECT * FROM profile_tokens').all(),
   };
 
   c.header('Cache-Control', 'no-store');
@@ -165,6 +166,7 @@ systemRoutes.post('/restore', async (c) => {
     'custom_rules',
     'proxy_groups',
     'profiles',
+    'profile_tokens',
   ] as const;
 
   const allowedColumns: Record<string, Set<string>> = {};
@@ -177,10 +179,20 @@ systemRoutes.post('/restore', async (c) => {
   try {
     if (body.settings && typeof body.settings === 'object') {
       const s = body.settings as Record<string, unknown>;
-      for (const k of ['base_template_yaml', 'global_proxy', 'github_mirror']) {
-        if (typeof s[k] === 'string') {
-          setSetting(k, s[k] as string);
-        }
+      if (typeof s.base_template_yaml === 'string') {
+        setSetting('base_template_yaml', s.base_template_yaml);
+      }
+      if (typeof s.global_proxy === 'string') {
+        const proxy = s.global_proxy.trim();
+        const err = validateOptionalUrl(proxy, ['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks:']);
+        if (err) throw new Error(`全局抓取代理格式无效 (${err})`);
+        setSetting('global_proxy', proxy);
+      }
+      if (typeof s.github_mirror === 'string') {
+        const mirror = s.github_mirror.trim();
+        const err = validateOptionalUrl(mirror, ['http:', 'https:']);
+        if (err) throw new Error(`GitHub 镜像前缀格式无效 (${err})`);
+        setSetting('github_mirror', mirror);
       }
       if (s.auto_sync_interval_min !== undefined) {
         const v = Math.max(0, Math.min(10080, Number(s.auto_sync_interval_min) || 0));
@@ -200,6 +212,7 @@ systemRoutes.post('/restore', async (c) => {
       custom_rules: ['id', 'rule_type', 'payload', 'target'],
       proxy_groups: ['id', 'name', 'type'],
       profiles: ['id', 'name', 'slug', 'token'],
+      profile_tokens: ['id', 'profile_id', 'name', 'token'],
     };
 
     const jsonArrayColumns: Record<string, string[]> = {
@@ -225,7 +238,13 @@ systemRoutes.post('/restore', async (c) => {
 
     for (const table of tables) {
       const rows = body[table];
-      if (!Array.isArray(rows)) continue;
+      if (!Array.isArray(rows)) {
+        // When restoring a legacy backup that has profiles but no profile_tokens, clear stale tokens
+        if (table === 'profile_tokens' && Array.isArray(body.profiles)) {
+          db.exec('DELETE FROM "profile_tokens"');
+        }
+        continue;
+      }
       if (rows.length > 2000) {
         throw new Error(`表 ${table} 行数超出上限 (2000)`);
       }
