@@ -403,5 +403,59 @@ custom_proxy_group=全球直连\`select\`[]DIRECT
       headers: { Cookie: cookiePair },
     });
     assert.equal(res.status, 200);
+
+    // 17. Group rename cascades across custom rules & profile final_target
+    res = await app.request('/api/groups', { headers: { Cookie: cookiePair } });
+    assert.equal(res.status, 200);
+    const groupsList = ((await res.json()) as { items: { id: string; name: string }[] }).items;
+    const finalGrp = groupsList.find((g) => g.name === '漏网之鱼');
+    assert.ok(finalGrp);
+
+    res = await app.request(`/api/groups/${finalGrp.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ name: '兜底出口' }),
+    });
+    assert.equal(res.status, 200);
+    const renameBody = (await res.json()) as { item: { name: string }; cascadedReferences: number };
+    assert.equal(renameBody.item.name, '兜底出口');
+    assert.ok(renameBody.cascadedReferences >= 1);
+
+    // 18. Last-Known-Good snapshot persistence, structured Diff, and fallback protection
+    res = await app.request(`/sub?token=${main.token}`);
+    assert.equal(res.status, 200);
+    const goodYaml = await res.text();
+    assert.ok(goodYaml.includes('兜底出口'));
+
+    res = await app.request(`/api/profiles/${main.id}/snapshots`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+    const snapList = ((await res.json()) as { items: { id: number; node_count: number }[] }).items;
+    assert.ok(snapList.length >= 1);
+
+    // Corrupt global template directly in DB to simulate broken base YAML, verify LKG fallback serves last good YAML
+    const { getDb } = await import('../src/db/index.js');
+    const { bumpConfigVersion } = await import('../src/services/cache.js');
+    getDb()
+      .prepare("UPDATE kv_settings SET value = '::invalid: [yaml' WHERE key = 'base_template_yaml'")
+      .run();
+    bumpConfigVersion();
+
+    res = await app.request(`/sub?token=${main.token}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-subforge-fallback'), 'last-known-good');
+    const fallbackYaml = await res.text();
+    assert.ok(fallbackYaml.includes('兜底出口'));
+
+    // Dashboard exposes runtime metrics and recorded LKG alert
+    res = await app.request('/api/system/dashboard', { headers: { Cookie: cookiePair } });
+    assert.equal(res.status, 200);
+    const dash = (await res.json()) as {
+      runtime: { rssMB: number; cacheEntries: number };
+      alerts: { title: string }[];
+    };
+    assert.ok(dash.runtime.rssMB > 0);
+    assert.ok(dash.alerts.some((a) => a.title.includes('自动回退上次有效配置')));
   });
 });

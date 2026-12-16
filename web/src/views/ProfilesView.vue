@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  History,
   KeyRound,
   Pencil,
   Plus,
@@ -22,6 +23,7 @@ import { api, copyToClipboard, formatBytes, formatTime } from '../api';
 import Badge from '../components/Badge.vue';
 import Modal from '../components/Modal.vue';
 import type {
+  CustomRuleItem,
   ProfileItem,
   ProfileTokenItem,
   ProxyGroupItem,
@@ -41,6 +43,35 @@ const tokens = ref<ProfileTokenItem[]>([]);
 const subscriptions = ref<SubscriptionItem[]>([]);
 const groups = ref<ProxyGroupItem[]>([]);
 const rulesets = ref<RulesetItem[]>([]);
+const customRules = ref<CustomRuleItem[]>([]);
+
+const NONE_SENTINEL = '__none__';
+
+interface SnapshotDiff {
+  addedNodes: string[];
+  removedNodes: string[];
+  addedGroups: string[];
+  removedGroups: string[];
+  ruleDelta: number;
+  templateChanges: string[];
+}
+
+interface ProfileSnapshotItem {
+  id: number;
+  content_hash: string;
+  node_count: number;
+  group_count: number;
+  rule_count: number;
+  byte_length: number;
+  created_at: number;
+  diff: SnapshotDiff | null;
+}
+
+const snapModalOpen = ref(false);
+const snapTitle = ref('');
+const snapProfileId = ref('');
+const snapLoading = ref(false);
+const snapItems = ref<ProfileSnapshotItem[]>([]);
 
 // Edit Profile modal
 const editOpen = ref(false);
@@ -54,6 +85,7 @@ const form = ref({
   include_custom_nodes: true,
   include_chains: true,
   include_custom_rules: true,
+  excluded_custom_rule_ids: [] as string[],
   node_include_regex: '',
   node_exclude_regex: '',
   auto_sort_mode: 'region_natural' as ProfileItem['auto_sort_mode'],
@@ -223,18 +255,20 @@ function setTokenExpiryDays(days: number | null) {
 
 async function load() {
   try {
-    const [pRes, tRes, sRes, gRes, rRes] = await Promise.all([
+    const [pRes, tRes, sRes, gRes, rRes, crRes] = await Promise.all([
       api<{ items: ProfileItem[] }>('/api/profiles'),
       api<{ items: ProfileTokenItem[] }>('/api/tokens'),
       api<{ items: SubscriptionItem[] }>('/api/subscriptions'),
       api<{ items: ProxyGroupItem[] }>('/api/groups'),
       api<{ items: RulesetItem[] }>('/api/rulesets'),
+      api<{ items: CustomRuleItem[] }>('/api/custom-rules'),
     ]);
     profiles.value = pRes.items;
     tokens.value = tRes.items;
     subscriptions.value = sRes.items;
     groups.value = gRes.items;
     rulesets.value = rRes.items;
+    customRules.value = crRes.items;
     if (
       tokenFilterProfileId.value !== 'all' &&
       !pRes.items.some((p) => p.id === tokenFilterProfileId.value)
@@ -256,6 +290,7 @@ function openCreate() {
     include_custom_nodes: true,
     include_chains: true,
     include_custom_rules: true,
+    excluded_custom_rule_ids: [],
     node_include_regex: '',
     node_exclude_regex: '',
     auto_sort_mode: 'region_natural',
@@ -285,6 +320,7 @@ function openEdit(p: ProfileItem) {
     include_custom_nodes: p.include_custom_nodes,
     include_chains: p.include_chains,
     include_custom_rules: p.include_custom_rules !== false,
+    excluded_custom_rule_ids: [...(p.excluded_custom_rule_ids || [])],
     node_include_regex: p.node_include_regex || '',
     node_exclude_regex: p.node_exclude_regex || '',
     auto_sort_mode: p.auto_sort_mode,
@@ -439,9 +475,40 @@ function jumpToProfileTokens(profileId: string) {
 }
 
 function toggleArrayItem(arr: string[], id: string) {
+  const noneIdx = arr.indexOf(NONE_SENTINEL);
+  if (noneIdx >= 0) arr.splice(noneIdx, 1);
   const idx = arr.indexOf(id);
   if (idx >= 0) arr.splice(idx, 1);
   else arr.push(id);
+}
+
+function setSelectionAll(arr: string[]) {
+  arr.splice(0, arr.length);
+}
+
+function setSelectionNone(arr: string[]) {
+  arr.splice(0, arr.length, NONE_SENTINEL);
+}
+
+async function openSnapshots(p: ProfileItem) {
+  snapTitle.value = `${p.name} · 历史有效快照与变更 Diff`;
+  snapProfileId.value = p.id;
+  snapItems.value = [];
+  snapLoading.value = true;
+  snapModalOpen.value = true;
+  try {
+    const res = await api<{ items: ProfileSnapshotItem[] }>(`/api/profiles/${p.id}/snapshots`);
+    snapItems.value = res.items;
+  } catch (err) {
+    snapModalOpen.value = false;
+    notify(err instanceof Error ? err.message : '加载历史快照失败', 'error');
+  } finally {
+    snapLoading.value = false;
+  }
+}
+
+function downloadSnapshot(snapId: number) {
+  window.location.href = `/api/profiles/${snapProfileId.value}/snapshots/${snapId}/yaml?download=1`;
 }
 
 async function saveProfile() {
@@ -645,6 +712,10 @@ onMounted(load);
               <FileCode2 class="h-3.5 w-3.5" />
               预览校验
             </button>
+            <button type="button" class="btn btn-secondary btn-sm" title="查看最近 3 份自动兜底快照与 Diff" @click="openSnapshots(p)">
+              <History class="h-3.5 w-3.5" />
+              历史快照
+            </button>
             <button type="button" class="btn btn-secondary btn-sm" title="导出完整规则 YAML" @click="exportProfileRules(p)">
               <Download class="h-3.5 w-3.5" />
             </button>
@@ -661,10 +732,27 @@ onMounted(load);
         </div>
 
         <div class="flex flex-wrap gap-x-5 gap-y-1 border-t border-slate-100 pt-2.5 text-xs text-slate-500">
-          <span>机场来源：{{ p.source_ids.length === 0 ? '全部已启用机场' : `已选 ${p.source_ids.length} 个` }}</span>
+          <span>
+            机场来源：{{
+              p.source_ids.includes(NONE_SENTINEL)
+                ? '全不选（纯自建）'
+                : p.source_ids.length === 0
+                  ? '全部已启用机场'
+                  : `已选 ${p.source_ids.length} 个`
+            }}
+          </span>
           <span>自建节点：{{ p.include_custom_nodes ? '包含' : '不含' }}</span>
           <span>链式代理：{{ p.include_chains ? '包含' : '不含' }}</span>
-          <span>自定义规则：{{ p.include_custom_rules === false ? '隐藏' : '包含' }}</span>
+          <span>
+            自定义规则：{{
+              p.include_custom_rules === false
+                ? '隐藏'
+                : p.excluded_custom_rule_ids && p.excluded_custom_rule_ids.length > 0
+                  ? `包含（排除 ${p.excluded_custom_rule_ids.length} 条）`
+                  : '包含'
+            }}
+          </span>
+          <span v-if="p.base_yaml_mode === 'merge'">模板：字段级合并继承</span>
           <span>兜底策略：{{ p.final_target }}</span>
           <span>汇总流量头：{{ p.aggregate_userinfo ? '开启' : '关闭' }}</span>
         </div>
@@ -823,7 +911,27 @@ onMounted(load);
         </div>
 
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-700">选择机场来源（全不选 = 包含全部已启用机场）</label>
+          <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+            <label class="block text-xs font-medium text-slate-700">选择机场来源</label>
+            <div class="flex gap-1.5 text-[11px]">
+              <button
+                type="button"
+                class="rounded px-1.5 py-0.5 cursor-pointer"
+                :class="form.source_ids.length === 0 ? 'bg-blue-100 text-blue-700 font-medium' : 'text-slate-500 hover:bg-slate-100'"
+                @click="setSelectionAll(form.source_ids)"
+              >
+                全部已启用
+              </button>
+              <button
+                type="button"
+                class="rounded px-1.5 py-0.5 cursor-pointer"
+                :class="form.source_ids.includes(NONE_SENTINEL) ? 'bg-amber-100 text-amber-800 font-medium' : 'text-slate-500 hover:bg-slate-100'"
+                @click="setSelectionNone(form.source_ids)"
+              >
+                全不选（纯自建）
+              </button>
+            </div>
+          </div>
           <div class="flex flex-wrap gap-2">
             <button
               v-for="s in subscriptions"
@@ -844,7 +952,27 @@ onMounted(load);
         </div>
 
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-700">选择策略组（全不选 = 包含全部已启用策略组）</label>
+          <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+            <label class="block text-xs font-medium text-slate-700">选择策略组</label>
+            <div class="flex gap-1.5 text-[11px]">
+              <button
+                type="button"
+                class="rounded px-1.5 py-0.5 cursor-pointer"
+                :class="form.group_ids.length === 0 ? 'bg-blue-100 text-blue-700 font-medium' : 'text-slate-500 hover:bg-slate-100'"
+                @click="setSelectionAll(form.group_ids)"
+              >
+                全部已启用
+              </button>
+              <button
+                type="button"
+                class="rounded px-1.5 py-0.5 cursor-pointer"
+                :class="form.group_ids.includes(NONE_SENTINEL) ? 'bg-amber-100 text-amber-800 font-medium' : 'text-slate-500 hover:bg-slate-100'"
+                @click="setSelectionNone(form.group_ids)"
+              >
+                全不选
+              </button>
+            </div>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="g in groups"
@@ -864,7 +992,27 @@ onMounted(load);
         </div>
 
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-700">选择规则集（全不选 = 包含全部已启用规则集）</label>
+          <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+            <label class="block text-xs font-medium text-slate-700">选择规则集</label>
+            <div class="flex gap-1.5 text-[11px]">
+              <button
+                type="button"
+                class="rounded px-1.5 py-0.5 cursor-pointer"
+                :class="form.ruleset_ids.length === 0 ? 'bg-blue-100 text-blue-700 font-medium' : 'text-slate-500 hover:bg-slate-100'"
+                @click="setSelectionAll(form.ruleset_ids)"
+              >
+                全部已启用
+              </button>
+              <button
+                type="button"
+                class="rounded px-1.5 py-0.5 cursor-pointer"
+                :class="form.ruleset_ids.includes(NONE_SENTINEL) ? 'bg-amber-100 text-amber-800 font-medium' : 'text-slate-500 hover:bg-slate-100'"
+                @click="setSelectionNone(form.ruleset_ids)"
+              >
+                全不选（仅自定义规则）
+              </button>
+            </div>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="rs in rulesets"
@@ -879,6 +1027,41 @@ onMounted(load);
               @click="toggleArrayItem(form.ruleset_ids, rs.id)"
             >
               {{ rs.name }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="form.include_custom_rules && customRules.length > 0" class="rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="block text-xs font-medium text-slate-700">
+              方案级排除指定自定义规则（可选，已排除 {{ form.excluded_custom_rule_ids.length }} 条）
+            </label>
+            <button
+              v-if="form.excluded_custom_rule_ids.length > 0"
+              type="button"
+              class="text-[11px] text-blue-600 hover:underline cursor-pointer"
+              @click="form.excluded_custom_rule_ids = []"
+            >
+              清空排除
+            </button>
+          </div>
+          <p class="text-[11px] text-slate-400">
+            点选希望在此方案中跳过（不输出）的规则，例如在路由器方案中排除桌面端 <code class="font-mono">PROCESS-NAME</code> 规则。
+          </p>
+          <div class="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+            <button
+              v-for="cr in customRules"
+              :key="cr.id"
+              type="button"
+              class="rounded-md border px-2 py-0.5 font-mono text-[11px] cursor-pointer transition"
+              :class="
+                form.excluded_custom_rule_ids.includes(cr.id)
+                  ? 'border-rose-400 bg-rose-50 text-rose-700 line-through'
+                  : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+              "
+              @click="toggleArrayItem(form.excluded_custom_rule_ids, cr.id)"
+            >
+              {{ cr.rule_type }},{{ cr.payload }} → {{ cr.target }}
             </button>
           </div>
         </div>
@@ -1113,6 +1296,81 @@ onMounted(load);
         <button type="button" class="btn btn-primary" :disabled="savingToken" @click="saveToken">
           {{ savingToken ? '提交中...' : editingTokenId ? '保存修改' : '签发 Token' }}
         </button>
+      </template>
+    </Modal>
+
+    <!-- Snapshots & Diff Modal -->
+    <Modal :open="snapModalOpen" :title="snapTitle" max-width="max-w-2xl" @close="snapModalOpen = false">
+      <div v-if="snapLoading" class="py-10 text-center text-sm text-slate-400">加载历史快照中...</div>
+      <div v-else-if="snapItems.length === 0" class="py-10 text-center text-sm text-slate-400">
+        暂无历史有效快照（客户端拉取一次 Mihomo 订阅并校验通过后会自动归档，最多保留最近 3 份，用于异常时自动防断网兜底）。
+      </div>
+      <div v-else class="space-y-3">
+        <p class="text-xs text-slate-500">
+          当配置模板出现语法错误时，SubForge 会自动下发最新一份有效快照，避免路由器或客户端拉到坏配置断网。
+        </p>
+        <div
+          v-for="(snap, idx) in snapItems"
+          :key="snap.id"
+          class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <Badge :tone="idx === 0 ? 'green' : 'neutral'">{{ idx === 0 ? '最新有效版 (LKG)' : `历史 #${snap.id}` }}</Badge>
+              <span class="font-mono text-xs text-slate-500">{{ snap.content_hash.slice(0, 10) }}</span>
+              <span class="text-xs text-slate-400">{{ formatTime(snap.created_at) }}</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" @click="downloadSnapshot(snap.id)">
+              <Download class="h-3.5 w-3.5" />
+              下载 YAML
+            </button>
+          </div>
+
+          <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
+            <span>节点 <strong>{{ snap.node_count }}</strong></span>
+            <span>策略组 <strong>{{ snap.group_count }}</strong></span>
+            <span>规则 <strong>{{ snap.rule_count.toLocaleString() }}</strong></span>
+            <span>体积 <strong>{{ formatBytes(snap.byte_length) }}</strong></span>
+          </div>
+
+          <div v-if="snap.diff" class="rounded-lg border border-slate-100 bg-slate-50 p-2.5 text-xs space-y-1">
+            <div class="font-medium text-slate-700">相对上一版变更摘要：</div>
+            <div v-if="snap.diff.addedNodes.length > 0" class="text-emerald-700">
+              + 新增 {{ snap.diff.addedNodes.length }} 个节点：{{ snap.diff.addedNodes.slice(0, 6).join('、') }}<span v-if="snap.diff.addedNodes.length > 6"> 等</span>
+            </div>
+            <div v-if="snap.diff.removedNodes.length > 0" class="text-rose-700">
+              - 移除 {{ snap.diff.removedNodes.length }} 个节点：{{ snap.diff.removedNodes.slice(0, 6).join('、') }}<span v-if="snap.diff.removedNodes.length > 6"> 等</span>
+            </div>
+            <div v-if="snap.diff.addedGroups.length > 0" class="text-emerald-700">
+              + 新增策略组：{{ snap.diff.addedGroups.join('、') }}
+            </div>
+            <div v-if="snap.diff.removedGroups.length > 0" class="text-rose-700">
+              - 移除策略组：{{ snap.diff.removedGroups.join('、') }}
+            </div>
+            <div v-if="snap.diff.ruleDelta !== 0" class="text-blue-700">
+              规则数变化：{{ snap.diff.ruleDelta > 0 ? `+${snap.diff.ruleDelta}` : snap.diff.ruleDelta }} 条
+            </div>
+            <div v-for="tc in snap.diff.templateChanges" :key="tc" class="text-amber-700 font-mono text-[11px]">
+              ~ {{ tc }}
+            </div>
+            <div
+              v-if="
+                snap.diff.addedNodes.length === 0 &&
+                snap.diff.removedNodes.length === 0 &&
+                snap.diff.addedGroups.length === 0 &&
+                snap.diff.removedGroups.length === 0 &&
+                snap.diff.ruleDelta === 0 &&
+                snap.diff.templateChanges.length === 0
+              "
+              class="text-slate-400"
+            >
+              仅节点参数或规则细节微调，节点/组列表与总数无变化。
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="snapModalOpen = false">关闭</button>
       </template>
     </Modal>
 

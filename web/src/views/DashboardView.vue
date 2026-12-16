@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { inject, onMounted, ref } from 'vue';
-import { AlertTriangle, RefreshCw } from 'lucide-vue-next';
+import { Activity, AlertTriangle, BellRing, RefreshCw, Trash2 } from 'lucide-vue-next';
 import { api, formatBytes, formatExpire, formatTime, getSubExpiryBadge } from '../api';
 import Badge from '../components/Badge.vue';
 import type { AuditLogItem, SubscriptionUserinfo } from '../types';
@@ -25,6 +25,23 @@ interface DashboardData {
     groups: number;
     profiles: number;
   };
+  runtime?: {
+    rssMB: number;
+    heapUsedMB: number;
+    uptimeSec: number;
+    dbSizeKB: number;
+    cacheEntries: number;
+    cacheBytesKB: number;
+    lastComposeMs: number;
+    eventLoopLagP95Ms: number;
+  };
+  alerts?: {
+    id: number;
+    level: 'info' | 'warning' | 'error';
+    title: string;
+    message: string;
+    created_at: number;
+  }[];
   subscriptions: {
     id: string;
     name: string;
@@ -98,6 +115,26 @@ function statusTone(status: number): 'green' | 'blue' | 'red' {
   return 'red';
 }
 
+function formatUptime(sec: number): string {
+  if (sec < 60) return `${sec} 秒`;
+  const mins = Math.floor(sec / 60);
+  if (mins < 60) return `${mins} 分钟`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} 小时 ${mins % 60} 分`;
+  const days = Math.floor(hrs / 24);
+  return `${days} 天 ${hrs % 24} 小时`;
+}
+
+async function clearAlerts() {
+  try {
+    await api('/api/system/alerts', { method: 'DELETE' });
+    notify('已清空告警记录');
+    await load();
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '清空告警失败', 'error');
+  }
+}
+
 onMounted(load);
 </script>
 
@@ -133,6 +170,53 @@ onMounted(load);
       <button type="button" class="btn btn-secondary btn-sm shrink-0 self-start sm:self-auto" @click="emit('navigate', 'rules')">
         查看规则集
       </button>
+    </div>
+
+    <!-- Runtime Health & Alerts -->
+    <div
+      v-if="data && data.alerts && data.alerts.length > 0"
+      class="card border-rose-200 bg-rose-50/40 overflow-hidden"
+    >
+      <div class="flex items-center justify-between border-b border-rose-200/70 px-4 sm:px-5 py-2.5">
+        <div class="flex items-center gap-2 text-xs font-semibold text-rose-800">
+          <BellRing class="h-3.5 w-3.5" />
+          运维告警记录（最近 {{ data.alerts.length }} 条）
+        </div>
+        <button type="button" class="inline-flex items-center gap-1 text-xs text-rose-600 hover:underline cursor-pointer" @click="clearAlerts">
+          <Trash2 class="h-3 w-3" />
+          清空
+        </button>
+      </div>
+      <div class="divide-y divide-rose-100 max-h-56 overflow-y-auto">
+        <div v-for="al in data.alerts" :key="al.id" class="px-4 sm:px-5 py-2.5 text-xs space-y-0.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <Badge :tone="al.level === 'error' ? 'red' : al.level === 'warning' ? 'amber' : 'blue'">
+                {{ al.level === 'error' ? '严重' : al.level === 'warning' ? '告警' : '提示' }}
+              </Badge>
+              <span class="font-medium text-slate-800">{{ al.title }}</span>
+            </div>
+            <span class="text-[11px] text-slate-400">{{ formatTime(al.created_at) }}</span>
+          </div>
+          <div class="text-slate-600 break-words">{{ al.message }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="data?.runtime"
+      class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600"
+    >
+      <span class="inline-flex items-center gap-1.5 font-medium text-slate-800">
+        <Activity class="h-3.5 w-3.5 text-emerald-600" />
+        运行状态
+      </span>
+      <span>常驻内存 <strong>{{ data.runtime.rssMB }} MB</strong>（Heap {{ data.runtime.heapUsedMB }} MB）</span>
+      <span>订阅缓存 <strong>{{ data.runtime.cacheEntries }} 项 / {{ data.runtime.cacheBytesKB }} KB</strong></span>
+      <span>SQLite <strong>{{ (data.runtime.dbSizeKB / 1024).toFixed(2) }} MB</strong></span>
+      <span v-if="data.runtime.lastComposeMs > 0">上次合成 <strong>{{ data.runtime.lastComposeMs }} ms</strong></span>
+      <span>事件循环 P95 <strong>{{ data.runtime.eventLoopLagP95Ms }} ms</strong></span>
+      <span>已运行 <strong>{{ formatUptime(data.runtime.uptimeSec) }}</strong></span>
     </div>
 
     <!-- Stat cards -->

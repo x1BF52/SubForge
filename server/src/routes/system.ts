@@ -1,7 +1,10 @@
 import { Hono } from 'hono';
 import {
+  clearAlertEvents,
+  getDatabaseFileSizeBytes,
   getDb,
   getSetting,
+  listAlertEvents,
   listAuditLogs,
   listChainProxies,
   listCustomNodes,
@@ -12,6 +15,8 @@ import {
   listSubscriptions,
   setSetting,
 } from '../db/index.js';
+import { sendTestAlert } from '../services/alerts.js';
+import { getCacheStats } from '../services/cache.js';
 import { getSubscriptionUnavailableReason, processSubscriptionNodes } from '../services/composer.js';
 
 export const systemRoutes = new Hono();
@@ -50,6 +55,10 @@ systemRoutes.get('/dashboard', (c) => {
     .filter((r) => r.enabled)
     .reduce((acc, r) => acc + r.rule_count, 0);
 
+  const mem = process.memoryUsage();
+  const cacheStats = getCacheStats();
+  const dbBytes = getDatabaseFileSizeBytes();
+
   return c.json({
     stats: {
       subscriptions: subs.length,
@@ -64,9 +73,35 @@ systemRoutes.get('/dashboard', (c) => {
       groups: groups.filter((g) => g.enabled).length,
       profiles: profiles.length,
     },
+    runtime: {
+      rssMB: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+      heapUsedMB: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+      uptimeSec: Math.floor(process.uptime()),
+      dbSizeKB: Math.round(dbBytes / 1024),
+      cacheEntries: cacheStats.entries,
+      cacheBytesKB: Math.round(cacheStats.totalBytes / 1024),
+      lastComposeMs: cacheStats.lastComposeMs,
+      eventLoopLagP95Ms: cacheStats.eventLoopLagP95Ms,
+    },
+    alerts: listAlertEvents(20),
     subscriptions: subSummaries,
     recentLogs: logs,
   });
+});
+
+systemRoutes.delete('/alerts', (c) => {
+  clearAlertEvents();
+  return c.json({ ok: true });
+});
+
+systemRoutes.post('/alerts/test', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { webhookUrl?: string };
+  try {
+    await sendTestAlert(body.webhookUrl !== undefined ? String(body.webhookUrl) : undefined);
+    return c.json({ ok: true });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : '发送测试通知失败' }, 400);
+  }
 });
 
 systemRoutes.get('/logs', (c) => {
@@ -84,6 +119,7 @@ systemRoutes.get('/settings', (c) => {
   return c.json({
     global_proxy: getSetting('global_proxy', ''),
     github_mirror: getSetting('github_mirror', ''),
+    alert_webhook_url: getSetting('alert_webhook_url', ''),
     auto_sync_interval_min: Number(getSetting('auto_sync_interval_min', '360')),
     ruleset_sync_interval_min: Number(getSetting('ruleset_sync_interval_min', '1440')),
   });
@@ -116,6 +152,12 @@ systemRoutes.put('/settings', async (c) => {
     if (err) return c.json({ error: `GitHub 镜像前缀格式无效 (${err})` }, 400);
     setSetting('github_mirror', mirror);
   }
+  if (body.alert_webhook_url !== undefined) {
+    const hook = String(body.alert_webhook_url).trim();
+    const err = validateOptionalUrl(hook, ['http:', 'https:']);
+    if (err) return c.json({ error: `告警 Webhook 格式无效 (${err})` }, 400);
+    setSetting('alert_webhook_url', hook);
+  }
   if (body.auto_sync_interval_min !== undefined) {
     const val = Math.max(0, Math.min(10080, Number(body.auto_sync_interval_min) || 0));
     setSetting('auto_sync_interval_min', String(val));
@@ -147,6 +189,7 @@ systemRoutes.get('/backup', (c) => {
       base_template_yaml: getSetting('base_template_yaml', ''),
       global_proxy: getSetting('global_proxy', ''),
       github_mirror: getSetting('github_mirror', ''),
+      alert_webhook_url: getSetting('alert_webhook_url', ''),
       auto_sync_interval_min: getSetting('auto_sync_interval_min', '360'),
       ruleset_sync_interval_min: getSetting('ruleset_sync_interval_min', '1440'),
     },
@@ -208,6 +251,12 @@ systemRoutes.post('/restore', async (c) => {
         const err = validateOptionalUrl(mirror, ['http:', 'https:']);
         if (err) throw new Error(`GitHub 镜像前缀格式无效 (${err})`);
         setSetting('github_mirror', mirror);
+      }
+      if (typeof s.alert_webhook_url === 'string') {
+        const hook = s.alert_webhook_url.trim();
+        const err = validateOptionalUrl(hook, ['http:', 'https:']);
+        if (err) throw new Error(`告警 Webhook 格式无效 (${err})`);
+        setSetting('alert_webhook_url', hook);
       }
       if (s.auto_sync_interval_min !== undefined) {
         const v = Math.max(0, Math.min(10080, Number(s.auto_sync_interval_min) || 0));

@@ -26,6 +26,24 @@ import {
 } from './defaults.js';
 
 let dbInstance: DatabaseSync | null = null;
+let currentDbPath = '';
+
+export function getDatabaseFileSizeBytes(): number {
+  if (!currentDbPath || currentDbPath === ':memory:') return 0;
+  try {
+    let total = fs.statSync(currentDbPath).size;
+    for (const suffix of ['-wal', '-shm']) {
+      try {
+        total += fs.statSync(currentDbPath + suffix).size;
+      } catch {
+        // Ignore if WAL/SHM absent
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
 
 export function genId(prefix = ''): string {
   const rand = crypto.randomBytes(8).toString('hex');
@@ -52,7 +70,16 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
 
 export function initDatabase(dbPath?: string): DatabaseSync {
   if (dbInstance && !dbPath) return dbInstance;
+  if (dbInstance && dbPath) {
+    try {
+      dbInstance.close();
+    } catch {
+      // ignore close errors during test re-init
+    }
+    dbInstance = null;
+  }
   const resolvedPath = dbPath || path.join(config.dataDir, 'subforge.db');
+  currentDbPath = resolvedPath;
   if (resolvedPath !== ':memory:') {
     fs.mkdirSync(path.dirname(resolvedPath), { recursive: true, mode: 0o700 });
   }
@@ -240,6 +267,32 @@ export function initDatabase(dbPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
     CREATE INDEX IF NOT EXISTS idx_profile_tokens_profile ON profile_tokens(profile_id);
+
+    CREATE TABLE IF NOT EXISTS profile_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      profile_id TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      node_count INTEGER NOT NULL DEFAULT 0,
+      group_count INTEGER NOT NULL DEFAULT 0,
+      rule_count INTEGER NOT NULL DEFAULT 0,
+      byte_length INTEGER NOT NULL DEFAULT 0,
+      yaml_gzip BLOB NOT NULL,
+      summary_json TEXT NOT NULL DEFAULT '{}',
+      userinfo_header TEXT DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_profile_snapshots_prof ON profile_snapshots(profile_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS alert_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      level TEXT NOT NULL DEFAULT 'warning',
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_alert_events_created ON alert_events(created_at DESC);
   `);
 
   runSchemaMigrations(db);
@@ -331,6 +384,11 @@ function runSchemaMigrations(db: DatabaseSync): void {
   ensureColumn('profiles', 'node_include_regex', "node_include_regex TEXT NOT NULL DEFAULT ''");
   ensureColumn('profiles', 'node_exclude_regex', "node_exclude_regex TEXT NOT NULL DEFAULT ''");
   ensureColumn('profiles', 'base_yaml_mode', "base_yaml_mode TEXT NOT NULL DEFAULT 'replace'");
+  ensureColumn(
+    'profiles',
+    'excluded_custom_rule_ids',
+    "excluded_custom_rule_ids TEXT NOT NULL DEFAULT '[]'",
+  );
 
   // Custom rules: top (before rulesets) vs bottom (after rulesets, before MATCH)
   ensureColumn('custom_rules', 'position', "position TEXT NOT NULL DEFAULT 'top'");
@@ -739,6 +797,7 @@ function mapProfile(row: Record<string, unknown>): ProfileRecord {
     include_custom_nodes: Boolean(row.include_custom_nodes),
     include_chains: Boolean(row.include_chains),
     include_custom_rules: row.include_custom_rules === undefined ? true : Boolean(row.include_custom_rules),
+    excluded_custom_rule_ids: safeJsonParse<string[]>(row.excluded_custom_rule_ids, []),
     node_include_regex: String(row.node_include_regex || ''),
     node_exclude_regex: String(row.node_exclude_regex || ''),
     source_order: safeJsonParse<string[]>(row.source_order, ['chains', 'custom']),
@@ -875,4 +934,176 @@ export function listAuditLogs(limit = 50): AuditLogRecord[] {
     message: String(r.message || ''),
     created_at: Number(r.created_at),
   }));
+}
+
+export interface ProfileSnapshotSummary {
+  nodeNames: string[];
+  groupNames: string[];
+  ruleCount: number;
+  fakeIpRange?: string;
+  allowLan?: boolean | null;
+  ipv6?: boolean | null;
+}
+
+export interface ProfileSnapshotRecord {
+  id: number;
+  profile_id: string;
+  content_hash: string;
+  node_count: number;
+  group_count: number;
+  rule_count: number;
+  byte_length: number;
+  yaml_gzip?: Uint8Array;
+  summary: ProfileSnapshotSummary;
+  userinfo_header: string;
+  created_at: number;
+}
+
+function mapSnapshot(row: Record<string, unknown>, includeBlob: boolean): ProfileSnapshotRecord {
+  const summary = safeJsonParse<ProfileSnapshotSummary>(row.summary_json, {
+    nodeNames: [],
+    groupNames: [],
+    ruleCount: 0,
+  });
+  return {
+    id: Number(row.id),
+    profile_id: String(row.profile_id),
+    content_hash: String(row.content_hash),
+    node_count: Number(row.node_count || 0),
+    group_count: Number(row.group_count || 0),
+    rule_count: Number(row.rule_count || 0),
+    byte_length: Number(row.byte_length || 0),
+    ...(includeBlob && row.yaml_gzip
+      ? { yaml_gzip: new Uint8Array(row.yaml_gzip as Uint8Array) }
+      : {}),
+    summary,
+    userinfo_header: String(row.userinfo_header || ''),
+    created_at: Number(row.created_at),
+  };
+}
+
+export function saveProfileSnapshot(input: {
+  profile_id: string;
+  content_hash: string;
+  node_count: number;
+  group_count: number;
+  rule_count: number;
+  byte_length: number;
+  yaml_gzip: Uint8Array;
+  summary: ProfileSnapshotSummary;
+  userinfo_header: string;
+}): void {
+  const db = getDb();
+  const latest = db
+    .prepare(
+      'SELECT id, content_hash FROM profile_snapshots WHERE profile_id = ? ORDER BY id DESC LIMIT 1',
+    )
+    .get(input.profile_id) as { id: number; content_hash: string } | undefined;
+
+  if (latest && latest.content_hash === input.content_hash) {
+    return;
+  }
+
+  db.prepare(`
+    INSERT INTO profile_snapshots (
+      profile_id, content_hash, node_count, group_count, rule_count, byte_length,
+      yaml_gzip, summary_json, userinfo_header, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    input.profile_id,
+    input.content_hash,
+    input.node_count,
+    input.group_count,
+    input.rule_count,
+    input.byte_length,
+    input.yaml_gzip,
+    JSON.stringify(input.summary),
+    input.userinfo_header,
+    Date.now(),
+  );
+
+  // Retain at most 3 snapshots per profile to keep SQLite compact on low-RAM VPS
+  db.prepare(`
+    DELETE FROM profile_snapshots
+    WHERE profile_id = ? AND id NOT IN (
+      SELECT id FROM profile_snapshots WHERE profile_id = ? ORDER BY id DESC LIMIT 3
+    )
+  `).run(input.profile_id, input.profile_id);
+}
+
+export function listProfileSnapshots(profileId: string): ProfileSnapshotRecord[] {
+  const rows = getDb()
+    .prepare(`
+      SELECT id, profile_id, content_hash, node_count, group_count, rule_count,
+             byte_length, summary_json, userinfo_header, created_at
+      FROM profile_snapshots
+      WHERE profile_id = ?
+      ORDER BY id DESC
+      LIMIT 3
+    `)
+    .all(profileId) as Record<string, unknown>[];
+  return rows.map((r) => mapSnapshot(r, false));
+}
+
+export function getLatestProfileSnapshot(profileId: string): ProfileSnapshotRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM profile_snapshots WHERE profile_id = ? ORDER BY id DESC LIMIT 1')
+    .get(profileId) as Record<string, unknown> | undefined;
+  return row ? mapSnapshot(row, true) : null;
+}
+
+export function getProfileSnapshotById(
+  profileId: string,
+  snapId: number,
+): ProfileSnapshotRecord | null {
+  const row = getDb()
+    .prepare('SELECT * FROM profile_snapshots WHERE profile_id = ? AND id = ? LIMIT 1')
+    .get(profileId, snapId) as Record<string, unknown> | undefined;
+  return row ? mapSnapshot(row, true) : null;
+}
+
+export function deleteProfileSnapshots(profileId: string): void {
+  getDb().prepare('DELETE FROM profile_snapshots WHERE profile_id = ?').run(profileId);
+}
+
+export interface AlertEventRecord {
+  id: number;
+  level: 'info' | 'warning' | 'error';
+  title: string;
+  message: string;
+  created_at: number;
+}
+
+export function insertAlertEvent(
+  level: 'info' | 'warning' | 'error',
+  title: string,
+  message: string,
+): void {
+  const db = getDb();
+  db.prepare(
+    'INSERT INTO alert_events (level, title, message, created_at) VALUES (?, ?, ?, ?)',
+  ).run(level, title.slice(0, 120), message.slice(0, 600), Date.now());
+
+  db.exec(`
+    DELETE FROM alert_events WHERE id <= (
+      SELECT id FROM alert_events ORDER BY id DESC LIMIT 1 OFFSET 100
+    )
+  `);
+}
+
+export function listAlertEvents(limit = 20): AlertEventRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM alert_events ORDER BY id DESC LIMIT ?')
+    .all(limit) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: Number(r.id),
+    level: (r.level as AlertEventRecord['level']) || 'warning',
+    title: String(r.title || ''),
+    message: String(r.message || ''),
+    created_at: Number(r.created_at),
+  }));
+}
+
+export function clearAlertEvents(): void {
+  getDb().exec('DELETE FROM alert_events');
 }

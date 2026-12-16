@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { inject, onMounted, ref } from 'vue';
-import { Download, Save, Trash2, Upload } from 'lucide-vue-next';
+import { BellRing, Download, Save, Trash2, Upload } from 'lucide-vue-next';
 import { api } from '../api';
 
 defineProps<{
@@ -12,10 +12,12 @@ const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => voi
 const settings = ref({
   global_proxy: '',
   github_mirror: '',
+  alert_webhook_url: '',
   auto_sync_interval_min: 360,
   ruleset_sync_interval_min: 1440,
 });
 const saving = ref(false);
+const testingAlert = ref(false);
 
 const pwdForm = ref({
   currentPassword: '',
@@ -42,6 +44,25 @@ async function saveSettings() {
     notify(err instanceof Error ? err.message : '保存失败', 'error');
   } finally {
     saving.value = false;
+  }
+}
+
+async function testAlertWebhook() {
+  if (!settings.value.alert_webhook_url.trim()) {
+    notify('请先填写告警 Webhook / Bark 地址', 'error');
+    return;
+  }
+  testingAlert.value = true;
+  try {
+    await api('/api/system/alerts/test', {
+      method: 'POST',
+      body: { webhookUrl: settings.value.alert_webhook_url.trim() },
+    });
+    notify('测试通知已发送，请检查接收端');
+  } catch (err) {
+    notify(err instanceof Error ? err.message : '发送测试通知失败', 'error');
+  } finally {
+    testingAlert.value = false;
   }
 }
 
@@ -155,6 +176,30 @@ onMounted(load);
             class="input font-mono text-xs"
             placeholder="支持 http://host:port 或 socks5://host:port"
           />
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-700">运维告警推送 Webhook / Bark（可选）</label>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input
+              v-model="settings.alert_webhook_url"
+              type="text"
+              class="input font-mono text-xs flex-1"
+              placeholder="例如：https://api.day.app/<你的BarkKey> 或通用 JSON Webhook URL"
+            />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm shrink-0"
+              :disabled="testingAlert || !settings.alert_webhook_url.trim()"
+              @click="testAlertWebhook"
+            >
+              <BellRing class="h-3.5 w-3.5" />
+              {{ testingAlert ? '发送中...' : '测试推送' }}
+            </button>
+          </div>
+          <p class="mt-1 text-[11px] text-slate-400">
+            在机场连续同步失败、即将/已到期、流量耗尽、规则集异常骤降或配置出错自动回退时触发通知（同类事件 6 小时去重）。
+          </p>
         </div>
 
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">

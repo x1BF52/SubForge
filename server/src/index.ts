@@ -135,6 +135,7 @@ export function createApp(): Hono {
     const nonContentMutation =
       c.req.path.endsWith('/simulate-rule') ||
       c.req.path === '/api/system/logs' ||
+      c.req.path.startsWith('/api/system/alerts') ||
       c.req.path.startsWith('/api/tokens') ||
       c.req.path.endsWith('/sync') ||
       c.req.path.endsWith('/sync-all');

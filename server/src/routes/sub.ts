@@ -10,8 +10,8 @@ import {
   listProfileTokens,
   recordProfileTokenHit,
 } from '../db/index.js';
-import { decodeCachedPayload, getOrBuildProfileCache } from '../services/cache.js';
-import { composeProfile } from '../services/composer.js';
+import { decodeCachedPayload, getOrBuildDeliveryCache } from '../services/cache.js';
+import { composeProfile, loadComposeContextData } from '../services/composer.js';
 import type { ProfileRecord, ProfileTokenRecord } from '../types.js';
 
 export const subRoutes = new Hono();
@@ -164,8 +164,12 @@ function serveProfile(
     recordProfileTokenHit(managedToken.id, ip, ua);
   }
 
-  const cached = getOrBuildProfileCache(profile.id, () => composeProfile(profile));
-  const cachedPayload = format === 'base64' ? cached.base64 : cached.mihomo;
+  const cached = getOrBuildDeliveryCache(profile, format, () =>
+    format === 'base64'
+      ? composeProfile(profile, loadComposeContextData({ skipRulesets: true }))
+      : composeProfile(profile),
+  );
+  const cachedPayload = cached.payload;
   const etag = cachedPayload.etag;
 
   const ext = format === 'base64' ? 'txt' : 'yaml';
@@ -221,6 +225,9 @@ function serveProfile(
   if (userinfoHeader) {
     headers['Subscription-Userinfo'] = userinfoHeader;
   }
+  if (cached.usedFallback) {
+    headers['X-SubForge-Fallback'] = 'last-known-good';
+  }
 
   const acceptEncoding = c.req.header('accept-encoding') || '';
   let payload: Uint8Array;
@@ -230,6 +237,12 @@ function serveProfile(
   } else {
     payload = decodeCachedPayload(cachedPayload);
   }
+
+  const statusNote = cached.usedFallback
+    ? `Fallback: Last Known Good (${cached.fallbackReason || 'compose error'})`
+    : cached.issueCount > 0
+      ? `${cached.issueCount} warnings`
+      : 'OK';
 
   insertAuditLog({
     profile_id: profile.id,
@@ -241,7 +254,7 @@ function serveProfile(
     node_count: cached.nodeCount,
     rule_count: format === 'base64' ? 0 : cached.ruleCount,
     duration_ms: Date.now() - start,
-    message: `${tokenTag}${cached.issueCount > 0 ? `${cached.issueCount} warnings` : 'OK'}`,
+    message: `${tokenTag}${statusNote}`,
   });
 
   return new Response(payload, { status: 200, headers });

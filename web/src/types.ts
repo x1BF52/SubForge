@@ -118,6 +118,7 @@ export interface ProfileItem {
   include_custom_nodes: boolean;
   include_chains: boolean;
   include_custom_rules: boolean;
+  excluded_custom_rule_ids?: string[];
   node_include_regex: string;
   node_exclude_regex: string;
   source_order: string[];

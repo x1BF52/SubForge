@@ -27,6 +27,14 @@ import type {
   ValidationIssue,
 } from '../types.js';
 
+export const NONE_SENTINEL = '__none__';
+
+export function matchesSelection(selectedIds: string[], id: string): boolean {
+  if (!selectedIds || selectedIds.length === 0) return true;
+  if (selectedIds.includes(NONE_SENTINEL)) return false;
+  return selectedIds.includes(id);
+}
+
 export const BUILTIN_TARGETS = new Set([
   'DIRECT',
   'REJECT',
@@ -153,11 +161,14 @@ export interface LoadContextOptions {
 }
 
 export function loadComposeContextData(options: LoadContextOptions = {}): ComposeContextData {
+  const skipRs =
+    options.skipRulesets ||
+    Boolean(options.rulesetIds && options.rulesetIds.includes(NONE_SENTINEL));
   return {
     subscriptions: listSubscriptions(),
     customNodes: listCustomNodes(),
     chains: listChainProxies(),
-    rulesets: options.skipRulesets ? [] : listEnabledRulesets(options.rulesetIds),
+    rulesets: skipRs ? [] : listEnabledRulesets(options.rulesetIds),
     customRules: listCustomRules(),
     proxyGroups: listProxyGroups(),
     defaultBaseYaml: getSetting('base_template_yaml', DEFAULT_BASE_TEMPLATE_YAML),
@@ -322,9 +333,8 @@ export function composeProfile(
   const nowMs = Date.now();
 
   // 1. Select enabled & non-expired subscriptions for this profile
-  const selectedSubIds = new Set(profile.source_ids);
   const candidateSubs = data.subscriptions.filter(
-    (s) => s.enabled && (selectedSubIds.size === 0 || selectedSubIds.has(s.id)),
+    (s) => s.enabled && matchesSelection(profile.source_ids, s.id),
   );
   const activeSubs: SubscriptionRecord[] = [];
   let nextExpireAt: number | null = null;
@@ -510,9 +520,8 @@ export function composeProfile(
   }
 
   // 6. Prepare proxy-groups (user groups + per-airport auto-generated tabs)
-  const selectedGroupIds = new Set(profile.group_ids);
   const rawUserGroups = data.proxyGroups.filter(
-    (g) => g.enabled && (selectedGroupIds.size === 0 || selectedGroupIds.has(g.id)),
+    (g) => g.enabled && matchesSelection(profile.group_ids, g.id),
   );
 
   // Build auto-generated per-airport dedicated tabs
@@ -655,7 +664,23 @@ export function composeProfile(
   if (profile.dedupe_nodes) {
     const seenEndpoint = new Set<string>();
     activeNodes = activeNodes.filter((n) => {
-      const ep = `${n.proxy.type}|${String(n.proxy.server).toLowerCase()}|${n.proxy.port}|${String(n.proxy['dialer-proxy'] || '')}`;
+      const p = n.proxy;
+      const wsOpts = p['ws-opts'] as Record<string, unknown> | undefined;
+      const grpcOpts = p['grpc-opts'] as Record<string, unknown> | undefined;
+      const realityOpts = p['reality-opts'] as Record<string, unknown> | undefined;
+      const ep = [
+        p.type,
+        String(p.server).toLowerCase(),
+        p.port,
+        String(p['dialer-proxy'] || ''),
+        String(p.uuid || ''),
+        String(p.password || ''),
+        String(p.sni || p.servername || ''),
+        String(p.network || ''),
+        String(wsOpts?.path || ''),
+        String(grpcOpts?.['grpc-service-name'] || ''),
+        String(realityOpts?.['public-key'] || ''),
+      ].join('|');
       if (seenEndpoint.has(ep)) return false;
       seenEndpoint.add(ep);
       return true;
@@ -867,14 +892,19 @@ export function composeProfile(
   };
 
   // Build unified interleaved rule stream sorted by flow_order ASC
-  const selectedRulesetIds = new Set(profile.ruleset_ids);
   const activeRulesets = data.rulesets.filter(
-    (rs) => rs.enabled && (selectedRulesetIds.size === 0 || selectedRulesetIds.has(rs.id)),
+    (rs) => rs.enabled && matchesSelection(profile.ruleset_ids, rs.id),
   );
+  const excludedCrIds = new Set(profile.excluded_custom_rule_ids || []);
   const activeCustomRules =
     profile.include_custom_rules === false
       ? []
-      : data.customRules.filter((cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH');
+      : data.customRules.filter(
+          (cr) =>
+            cr.enabled &&
+            cr.rule_type.toUpperCase() !== 'MATCH' &&
+            !excludedCrIds.has(cr.id),
+        );
 
   type FlowEntry =
     | { kind: 'cr'; order: number; subOrder: number; cr: CustomRuleRecord }

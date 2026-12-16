@@ -95,15 +95,18 @@ groupRoutes.put('/groups/:id', async (c) => {
     return c.json({ error: '不支持的策略组类型' }, 400);
   }
 
-  getDb()
-    .prepare(`
+  const db = getDb();
+  let cascadedReferences = 0;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`
       UPDATE proxy_groups
       SET name = ?, type = ?, include_sources = ?, filter_regex = ?, exclude_regex = ?,
           static_proxies = ?, include_all_proxies = ?, url = ?, interval = ?,
           tolerance = ?, lazy = ?, strategy = ?, enabled = ?
       WHERE id = ?
-    `)
-    .run(
+    `).run(
       name,
       type,
       JSON.stringify(
@@ -130,7 +133,49 @@ groupRoutes.put('/groups/:id', async (c) => {
       id,
     );
 
-  return c.json({ item: getProxyGroup(id) });
+    // Cascade group rename across rules, rulesets, chains, custom nodes, profiles, and other groups' static_proxies
+    if (name !== existing.name) {
+      cascadedReferences += Number(
+        db.prepare('UPDATE custom_rules SET target = ? WHERE target = ?').run(name, existing.name).changes || 0,
+      );
+      cascadedReferences += Number(
+        db.prepare('UPDATE rulesets SET target = ? WHERE target = ?').run(name, existing.name).changes || 0,
+      );
+      cascadedReferences += Number(
+        db.prepare('UPDATE chain_proxies SET dialer_proxy = ? WHERE dialer_proxy = ?').run(name, existing.name).changes || 0,
+      );
+      cascadedReferences += Number(
+        db.prepare('UPDATE custom_nodes SET dialer_proxy = ? WHERE dialer_proxy = ?').run(name, existing.name).changes || 0,
+      );
+      cascadedReferences += Number(
+        db.prepare('UPDATE profiles SET final_target = ? WHERE final_target = ?').run(name, existing.name).changes || 0,
+      );
+
+      const allGroups = db
+        .prepare('SELECT id, static_proxies FROM proxy_groups')
+        .all() as { id: string; static_proxies: string }[];
+      const updStatic = db.prepare('UPDATE proxy_groups SET static_proxies = ? WHERE id = ?');
+      for (const g of allGroups) {
+        try {
+          const list = JSON.parse(g.static_proxies || '[]') as unknown;
+          if (Array.isArray(list) && list.includes(existing.name)) {
+            const updated = list.map((x) => (x === existing.name ? name : x));
+            updStatic.run(JSON.stringify(updated), g.id);
+            cascadedReferences++;
+          }
+        } catch {
+          // ignore malformed json
+        }
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return c.json({ item: getProxyGroup(id), cascadedReferences });
 });
 
 groupRoutes.delete('/groups/:id', (c) => {

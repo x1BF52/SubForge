@@ -11,6 +11,7 @@ import {
 import { parseRulesetContent } from '../parsers/ruleset.js';
 import { parseSubscriptionContent, parseUserinfoHeader } from '../parsers/subscription.js';
 import type { RulesetRecord, SubscriptionRecord } from '../types.js';
+import { emitAlert } from './alerts.js';
 import { bumpConfigVersion } from './cache.js';
 import { fetchText } from './fetcher.js';
 
@@ -27,11 +28,12 @@ const inFlightRsSyncs = new Map<string, Promise<SyncRulesetResult>>();
 const BACKOFF_STEPS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000, 180 * 60_000];
 const retryBackoff = new Map<string, { failures: number; nextRetryAt: number }>();
 
-function recordSyncFailure(key: string): void {
+function recordSyncFailure(key: string): number {
   const prev = retryBackoff.get(key);
   const failures = (prev?.failures || 0) + 1;
   const delay = BACKOFF_STEPS_MS[Math.min(failures - 1, BACKOFF_STEPS_MS.length - 1)];
   retryBackoff.set(key, { failures, nextRetryAt: Date.now() + delay });
+  return failures;
 }
 
 function clearSyncBackoff(key: string): void {
@@ -121,6 +123,46 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
       bumpConfigVersion();
     }
 
+    // Emit proactive expiry / quota alerts
+    if (mergedUserinfo.expire && mergedUserinfo.expire > 0) {
+      const expMs = mergedUserinfo.expire > 1e12 ? mergedUserinfo.expire : mergedUserinfo.expire * 1000;
+      const daysLeft = (expMs - now) / 86_400_000;
+      if (daysLeft <= 0) {
+        emitAlert({
+          key: `sub-expired:${id}`,
+          level: 'error',
+          title: `机场「${sub.name}」已到期`,
+          message: `订阅已过期${sub.auto_exclude_expired !== false ? '，系统已自动剔除其节点与流量统计' : ''}，请及时续费。`,
+        });
+      } else if (daysLeft <= 3) {
+        emitAlert({
+          key: `sub-expiring:${id}`,
+          level: 'warning',
+          title: `机场「${sub.name}」即将到期`,
+          message: `剩余约 ${Math.max(1, Math.ceil(daysLeft))} 天到期，请提前留意续费。`,
+        });
+      }
+    }
+    if (mergedUserinfo.total && mergedUserinfo.total > 0) {
+      const used = (mergedUserinfo.upload || 0) + (mergedUserinfo.download || 0);
+      const ratio = used / mergedUserinfo.total;
+      if (ratio >= 1) {
+        emitAlert({
+          key: `sub-exhausted:${id}`,
+          level: 'error',
+          title: `机场「${sub.name}」流量已耗尽`,
+          message: `已用流量达到总额度 100%${sub.auto_exclude_expired !== false ? '，已自动剔除节点直至重置' : ''}。`,
+        });
+      } else if (ratio >= 0.95) {
+        emitAlert({
+          key: `sub-low-quota:${id}`,
+          level: 'warning',
+          title: `机场「${sub.name}」流量告急`,
+          message: `已使用 ${(ratio * 100).toFixed(1)}% 流量，请注意剩余额度。`,
+        });
+      }
+    }
+
     return {
       ok: true,
       subscription: getSubscription(id)!,
@@ -131,7 +173,15 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
     };
   } catch (err) {
     const message = sanitizeErrorMessage(err);
-    recordSyncFailure(`sub:${id}`);
+    const failCount = recordSyncFailure(`sub:${id}`);
+    if (failCount >= 2) {
+      emitAlert({
+        key: `sub-sync-fail:${id}`,
+        level: 'warning',
+        title: `机场「${sub.name}」连续同步失败 (${failCount} 次)`,
+        message: `最近错误：${message}（已保留上次可用节点缓存并自动退避重试）`,
+      });
+    }
     getDb()
       .prepare(`
         UPDATE subscriptions
@@ -203,9 +253,14 @@ async function doSyncRuleset(id: string): Promise<SyncRulesetResult> {
 
     // Abnormal shrinkage protection for large rulesets (e.g. upstream returned error page with a few parseable lines)
     if (rs.rule_count >= 100 && rules.length < Math.min(50, Math.floor(rs.rule_count * 0.1))) {
-      throw new Error(
-        `规则数量异常骤降（原 ${rs.rule_count} 条 → 新 ${rules.length} 条），已拒绝覆盖并保留上次缓存`,
-      );
+      const shrinkMsg = `规则数量异常骤降（原 ${rs.rule_count} 条 → 新 ${rules.length} 条），已拒绝覆盖并保留上次缓存`;
+      emitAlert({
+        key: `rs-shrink:${id}`,
+        level: 'error',
+        title: `规则集「${rs.name}」异常骤降被拦截`,
+        message: shrinkMsg,
+      });
+      throw new Error(shrinkMsg);
     }
 
     // Guard against concurrent URL/format edit while fetch was in flight
@@ -245,7 +300,15 @@ async function doSyncRuleset(id: string): Promise<SyncRulesetResult> {
     };
   } catch (err) {
     const message = sanitizeErrorMessage(err);
-    recordSyncFailure(`rs:${id}`);
+    const failCount = recordSyncFailure(`rs:${id}`);
+    if (failCount >= 2) {
+      emitAlert({
+        key: `rs-sync-fail:${id}`,
+        level: 'warning',
+        title: `规则集「${rs.name}」连续同步失败 (${failCount} 次)`,
+        message: `最近错误：${message}（已保留上次规则缓存并自动退避重试）`,
+      });
+    }
     getDb()
       .prepare(`
         UPDATE rulesets

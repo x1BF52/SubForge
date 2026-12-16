@@ -9,6 +9,7 @@ import {
   BUILTIN_TARGETS,
   composeProfile,
   loadComposeContextData,
+  matchesSelection,
   stripEmoji,
   type ComposeContextData,
 } from './composer.js';
@@ -181,14 +182,19 @@ function buildStages(
   const stages: InternalStage[] = [];
 
   // Unified interleaved stream matching composer.ts flow_order ASC
-  const selectedRsIds = new Set(profile.ruleset_ids);
   const activeRulesets = data.rulesets.filter(
-    (rs) => rs.enabled && (selectedRsIds.size === 0 || selectedRsIds.has(rs.id)),
+    (rs) => rs.enabled && matchesSelection(profile.ruleset_ids, rs.id),
   );
+  const excludedCrIds = new Set(profile.excluded_custom_rule_ids || []);
   const activeCustomRules =
     profile.include_custom_rules === false
       ? []
-      : data.customRules.filter((cr) => cr.enabled && cr.rule_type.toUpperCase() !== 'MATCH');
+      : data.customRules.filter(
+          (cr) =>
+            cr.enabled &&
+            cr.rule_type.toUpperCase() !== 'MATCH' &&
+            !excludedCrIds.has(cr.id),
+        );
 
   type FlowEntry =
     | { kind: 'cr'; order: number; subOrder: number; cr: (typeof activeCustomRules)[number] }
@@ -368,6 +374,7 @@ function detectQueryType(raw: string, explicit?: string): 'domain' | 'ipv4' | 'i
   const ver = net.isIP(clean);
   if (ver === 4) return 'ipv4';
   if (ver === 6) return 'ipv6';
+  if (/\.(exe|app|bin|dll|so|dylib|com\.exe)$/i.test(clean)) return 'process';
   if (clean.includes('.')) return 'domain';
   return 'process';
 }

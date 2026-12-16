@@ -135,10 +135,11 @@ export interface ProfileRecord {
   slug: string;
   token: string;
   enabled: boolean;
-  source_ids: string[]; // empty = all enabled subscriptions
+  source_ids: string[]; // empty = all enabled subscriptions; ['__none__'] = none
   include_custom_nodes: boolean;
   include_chains: boolean;
   include_custom_rules: boolean;
+  excluded_custom_rule_ids?: string[];
   node_include_regex: string;
   node_exclude_regex: string;
   source_order: string[]; // ['chains', 'custom', subId1, subId2...]

@@ -1,14 +1,19 @@
+import zlib from 'node:zlib';
 import { Hono } from 'hono';
 import yaml from 'js-yaml';
 import {
+  deleteProfileSnapshots,
   deleteProfileTokensByProfile,
   genId,
   genToken,
   getDb,
   getProfile,
+  getProfileSnapshotById,
   isTokenInUse,
   listProfiles,
+  listProfileSnapshots,
 } from '../db/index.js';
+import { computeSnapshotDiff } from '../services/cache.js';
 import { composeProfile, loadComposeContextData } from '../services/composer.js';
 import { analyzeRulePipeline, simulateRuleMatch } from '../services/ruleMatcher.js';
 
@@ -82,18 +87,21 @@ profileRoutes.post('/', async (c) => {
   while (isTokenInUse(token)) token = genToken();
 
   const baseYamlMode = body.base_yaml_mode === 'merge' ? 'merge' : 'replace';
+  const excludedCrIds = Array.isArray(body.excluded_custom_rule_ids)
+    ? body.excluded_custom_rule_ids.map(String)
+    : [];
 
   try {
     getDb()
       .prepare(`
         INSERT INTO profiles (
           id, name, slug, token, enabled, source_ids, include_custom_nodes, include_chains,
-          include_custom_rules, node_include_regex, node_exclude_regex,
+          include_custom_rules, excluded_custom_rule_ids, node_include_regex, node_exclude_regex,
           source_order, auto_sort_mode, node_order, pinned_keys, excluded_keys,
           ruleset_ids, group_ids, aggregate_userinfo, update_interval, custom_base_yaml,
           base_yaml_mode, final_target, strip_group_emoji, strip_node_emoji, force_no_resolve,
           force_udp, dedupe_nodes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -105,6 +113,7 @@ profileRoutes.post('/', async (c) => {
         body.include_custom_nodes === false ? 0 : 1,
         body.include_chains === false ? 0 : 1,
         body.include_custom_rules === false ? 0 : 1,
+        JSON.stringify(excludedCrIds),
         nodeIncludeRegex,
         nodeExcludeRegex,
         JSON.stringify(
@@ -204,13 +213,17 @@ profileRoutes.put('/:id', async (c) => {
         ? 'merge'
         : 'replace'
       : existing.base_yaml_mode || 'replace';
+  const excludedCrIds = Array.isArray(body.excluded_custom_rule_ids)
+    ? body.excluded_custom_rule_ids.map(String)
+    : existing.excluded_custom_rule_ids || [];
 
   try {
     getDb()
       .prepare(`
         UPDATE profiles
         SET name = ?, slug = ?, enabled = ?, source_ids = ?, include_custom_nodes = ?,
-            include_chains = ?, include_custom_rules = ?, node_include_regex = ?, node_exclude_regex = ?,
+            include_chains = ?, include_custom_rules = ?, excluded_custom_rule_ids = ?,
+            node_include_regex = ?, node_exclude_regex = ?,
             source_order = ?, auto_sort_mode = ?, node_order = ?,
             pinned_keys = ?, excluded_keys = ?, ruleset_ids = ?, group_ids = ?,
             aggregate_userinfo = ?, update_interval = ?, custom_base_yaml = ?, base_yaml_mode = ?,
@@ -244,6 +257,7 @@ profileRoutes.put('/:id', async (c) => {
           : existing.include_custom_rules
             ? 1
             : 0,
+        JSON.stringify(excludedCrIds),
         nodeIncludeRegex,
         nodeExcludeRegex,
         JSON.stringify(
@@ -318,6 +332,7 @@ profileRoutes.delete('/:id', (c) => {
   const res = getDb().prepare('DELETE FROM profiles WHERE id = ?').run(id);
   if (res.changes === 0) return c.json({ error: '方案不存在' }, 404);
   deleteProfileTokensByProfile(id);
+  deleteProfileSnapshots(id);
   return c.json({ ok: true });
 });
 
@@ -442,6 +457,50 @@ profileRoutes.post('/:id/simulate-rule', async (c) => {
   if (!query) return c.json({ error: '请输入要测试的域名、IP 或进程名' }, 400);
 
   return c.json(simulateRuleMatch(profile, query, body.queryType));
+});
+
+profileRoutes.get('/:id/snapshots', (c) => {
+  const id = c.req.param('id');
+  const profile = getProfile(id);
+  if (!profile) return c.json({ error: '方案不存在' }, 404);
+
+  const snaps = listProfileSnapshots(id);
+  const items = snaps.map((snap, idx) => {
+    const prev = snaps[idx + 1];
+    const diff = prev ? computeSnapshotDiff(prev.summary, snap.summary) : null;
+    return {
+      id: snap.id,
+      content_hash: snap.content_hash,
+      node_count: snap.node_count,
+      group_count: snap.group_count,
+      rule_count: snap.rule_count,
+      byte_length: snap.byte_length,
+      created_at: snap.created_at,
+      diff,
+    };
+  });
+  return c.json({ items });
+});
+
+profileRoutes.get('/:id/snapshots/:snapId/yaml', (c) => {
+  const id = c.req.param('id');
+  const snapId = Number(c.req.param('snapId'));
+  const profile = getProfile(id);
+  if (!profile || !Number.isInteger(snapId)) return c.json({ error: '快照不存在' }, 404);
+
+  const snap = getProfileSnapshotById(id, snapId);
+  if (!snap?.yaml_gzip) return c.json({ error: '快照不存在' }, 404);
+
+  const yamlText = zlib.gunzipSync(snap.yaml_gzip).toString('utf8');
+  const safeSlug = sanitizeSlug(profile.slug) || 'profile';
+  const download = c.req.query('download') === '1';
+  if (download) {
+    c.header(
+      'Content-Disposition',
+      `attachment; filename="${safeSlug}-snap-${snap.id}.yaml"`,
+    );
+  }
+  return c.text(yamlText, 200, { 'Content-Type': 'text/yaml; charset=utf-8' });
 });
 
 profileRoutes.get('/:id/export-rules', (c) => {

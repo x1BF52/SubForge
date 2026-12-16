@@ -707,4 +707,56 @@ sniffer: null
     assert.equal(parsed.dns['enhanced-mode'], 'fake-ip');
     assert.ok(Array.isArray(parsed.dns.nameserver) && parsed.dns.nameserver.length > 0);
   });
+
+  it('supports explicit NONE selection, per-profile custom rule exclusion, and credential-aware deduplication', () => {
+    const ctx = makeContext();
+    // Add two custom nodes on same host:port with DIFFERENT uuid -> strict dedupe must keep both
+    ctx.customNodes.push({
+      id: 'node_us_2',
+      name: '自建美国账号2',
+      enabled: true,
+      proxy: { name: '自建美国账号2', type: 'vless', server: '1.2.3.4', port: 443, uuid: 'u2' },
+      source_uri: '',
+      dialer_proxy: '',
+      tags: [],
+      sort_order: 1,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    // Add desktop process rule to exclude in router profile
+    ctx.customRules.push({
+      id: 'cr_proc',
+      rule_type: 'PROCESS-NAME',
+      payload: 'SimplePlanes 2.exe',
+      target: 'DIRECT',
+      no_resolve: false,
+      position: 'top',
+      comment: '',
+      enabled: true,
+      sort_order: 5,
+      flow_order: 1005,
+      created_at: Date.now(),
+    });
+
+    const composed = composeProfile(
+      makeProfile({
+        source_ids: ['__none__'], // Explicitly exclude all airports (custom-only)
+        ruleset_ids: ['__none__'], // Explicitly exclude all remote rulesets
+        include_chains: false,
+        excluded_custom_rule_ids: ['cr_proc'],
+        dedupe_nodes: true,
+      }),
+      ctx,
+    );
+
+    const names = composed.activeNodes.map((n) => n.proxy.name);
+    // No airport nodes included, both distinct-UUID custom nodes preserved
+    assert.ok(!names.some((n) => n.startsWith('[A] ')));
+    assert.ok(names.includes('自建美国落地'));
+    assert.ok(names.includes('自建美国账号2'));
+    // Excluded custom rule and remote rulesets are absent, other custom rules stay
+    assert.ok(!composed.finalRules.some((r) => r.includes('SimplePlanes 2.exe')));
+    assert.ok(!composed.finalRules.some((r) => r.includes('1.1.1.0/24')));
+    assert.ok(composed.finalRules.some((r) => r.includes('openai.com')));
+  });
 });
