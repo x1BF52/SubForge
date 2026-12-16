@@ -5,8 +5,8 @@ import {
   listChainProxies,
   listCustomNodes,
   listCustomRules,
+  listEnabledRulesets,
   listProxyGroups,
-  listRulesets,
   listSubscriptions,
 } from '../db/index.js';
 import { isIpRuleType } from '../parsers/ruleset.js';
@@ -147,16 +147,43 @@ export interface ComposeContextData {
   defaultBaseYaml: string;
 }
 
-export function loadComposeContextData(): ComposeContextData {
+export interface LoadContextOptions {
+  rulesetIds?: string[];
+  skipRulesets?: boolean;
+}
+
+export function loadComposeContextData(options: LoadContextOptions = {}): ComposeContextData {
   return {
     subscriptions: listSubscriptions(),
     customNodes: listCustomNodes(),
     chains: listChainProxies(),
-    rulesets: listRulesets(),
+    rulesets: options.skipRulesets ? [] : listEnabledRulesets(options.rulesetIds),
     customRules: listCustomRules(),
     proxyGroups: listProxyGroups(),
     defaultBaseYaml: getSetting('base_template_yaml', DEFAULT_BASE_TEMPLATE_YAML),
   };
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepMergeYaml(
+  base: Record<string, unknown>,
+  override: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(override)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (v === null) {
+      delete out[k];
+    } else if (isPlainObject(v) && isPlainObject(out[k])) {
+      out[k] = deepMergeYaml(out[k] as Record<string, unknown>, v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 function compareNodesTier12(
@@ -184,14 +211,16 @@ function compareNodesTier12(
 function breakAllReferenceCycles(
   groups: { name: string; proxies: string[] }[],
   proxies: ProxyNode[],
+  clonedChainNames: Set<string>,
   issues: ValidationIssue[],
-): void {
+): Set<string> {
   const groupMap = new Map<string, { name: string; proxies: string[] }>();
   for (const g of groups) groupMap.set(g.name, g);
 
   const proxyMap = new Map<string, ProxyNode>();
   for (const p of proxies) proxyMap.set(p.name, p);
 
+  const droppedChains = new Set<string>();
   const state = new Map<string, 0 | 1 | 2>();
 
   function dfs(nodeName: string, stack: string[]) {
@@ -229,11 +258,19 @@ function breakAllReferenceCycles(
       if (typeof dp === 'string' && dp.trim() && (groupMap.has(dp) || proxyMap.has(dp))) {
         const st = state.get(dp) || 0;
         if (st === 1) {
-          issues.push({
-            level: 'warning',
-            message: `检测到链式代理循环引用：${[...stack, dp].join(' -> ')}，已自动移除节点「${nodeName}」的 dialer-proxy`,
-          });
-          delete proxy['dialer-proxy'];
+          if (clonedChainNames.has(nodeName)) {
+            issues.push({
+              level: 'warning',
+              message: `检测到链式代理循环引用：${[...stack, dp].join(' -> ')}，已安全剔除链式节点「${nodeName}」以避免静默裸连落地机`,
+            });
+            droppedChains.add(nodeName);
+          } else {
+            issues.push({
+              level: 'warning',
+              message: `检测到链式代理循环引用：${[...stack, dp].join(' -> ')}，已自动移除节点「${nodeName}」的 dialer-proxy`,
+            });
+            delete proxy['dialer-proxy'];
+          }
         } else if (st === 0) {
           dfs(dp, [...stack, dp]);
         }
@@ -253,6 +290,8 @@ function breakAllReferenceCycles(
       dfs(p.name, [p.name]);
     }
   }
+
+  return droppedChains;
 }
 
 function normalizeExpireMs(expire: number): number {
@@ -277,7 +316,7 @@ export function getSubscriptionUnavailableReason(
 
 export function composeProfile(
   profile: ProfileRecord,
-  data: ComposeContextData = loadComposeContextData(),
+  data: ComposeContextData = loadComposeContextData({ rulesetIds: profile.ruleset_ids }),
 ): ComposedResult {
   const issues: ValidationIssue[] = [];
   const nowMs = Date.now();
@@ -384,6 +423,13 @@ export function composeProfile(
           message: `链式代理「${chain.name}」的落地节点 (${chain.landing_key}) 未找到或未启用，已跳过`,
         });
         continue;
+      }
+
+      if (!profile.include_custom_nodes && chain.landing_key.startsWith('custom:')) {
+        issues.push({
+          level: 'warning',
+          message: `提示：当前方案已隐藏普通自建节点，但链式代理「${chain.name}」仍包含自建落地节点连接参数`,
+        });
       }
 
       const stableKey = `chain:${chain.id}`;
@@ -733,13 +779,28 @@ export function composeProfile(
   }
 
   // Validate dialer-proxy references on active nodes
-  const sanitizedProxies: ProxyNode[] = activeNodes.map((node) => {
+  // Cloned chain nodes with invalid dialer-proxy are safely dropped instead of silently falling back to direct landing
+  const clonedChainNames = new Set(
+    activeNodes.filter((n) => n.stableKey.startsWith('chain:')).map((n) => n.proxy.name),
+  );
+  const droppedChainNames = new Set<string>();
+  let sanitizedProxies: ProxyNode[] = [];
+
+  for (const node of activeNodes) {
     const copy: ProxyNode = { ...node.proxy };
     const dp = copy['dialer-proxy'];
     if (typeof dp === 'string' && dp.trim()) {
       const invalid =
         dp === copy.name || (!activeProxyNameSet.has(dp) && !keptGroupNames.has(dp));
       if (invalid) {
+        if (clonedChainNames.has(copy.name)) {
+          issues.push({
+            level: 'warning',
+            message: `链式节点「${copy.name}」的前置代理 dialer-proxy「${dp}」无效或指向自身，已安全剔除该链式节点以避免静默裸连落地机`,
+          });
+          droppedChainNames.add(copy.name);
+          continue;
+        }
         issues.push({
           level: 'warning',
           message: `节点「${copy.name}」的前置代理 dialer-proxy「${dp}」无效或指向自身，已自动移除该字段以保证配置可加载`,
@@ -747,11 +808,26 @@ export function composeProfile(
         delete copy['dialer-proxy'];
       }
     }
-    return copy;
-  });
+    sanitizedProxies.push(copy);
+  }
 
   // Pass 4: unified DFS cycle detection across groups AND proxy dialer-proxy references
-  breakAllReferenceCycles(compiledGroups, sanitizedProxies, issues);
+  const cycleDroppedChains = breakAllReferenceCycles(
+    compiledGroups,
+    sanitizedProxies,
+    clonedChainNames,
+    issues,
+  );
+  for (const name of cycleDroppedChains) droppedChainNames.add(name);
+
+  if (droppedChainNames.size > 0) {
+    sanitizedProxies = sanitizedProxies.filter((p) => !droppedChainNames.has(p.name));
+    for (const name of droppedChainNames) activeProxyNameSet.delete(name);
+    for (const grp of compiledGroups) {
+      const remaining = grp.proxies.filter((member) => !droppedChainNames.has(member));
+      grp.proxies = remaining.length > 0 ? remaining : ['DIRECT'];
+    }
+  }
 
   // 7. Build inline rules: custom top rules -> enabled rulesets -> MATCH
   const validTargets = new Set<string>([
@@ -851,21 +927,51 @@ export function composeProfile(
 
   finalRules.push(`MATCH,${fallbackTarget}`);
 
-  // 8. Parse base YAML template and merge proxies / proxy-groups / rules
-  const baseYamlText = (profile.custom_base_yaml || '').trim() || data.defaultBaseYaml;
+  // 8. Parse base YAML template (supports full replace or field-level recursive merge)
+  const customYamlText = (profile.custom_base_yaml || '').trim();
   let baseObj: Record<string, unknown> = {};
-  try {
-    const loaded = yaml.load(baseYamlText);
-    if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
-      baseObj = { ...(loaded as Record<string, unknown>) };
-    } else {
-      issues.push({ level: 'error', message: '基础 YAML 模板根节点必须是键值对对象' });
+  if (profile.base_yaml_mode === 'merge' && customYamlText) {
+    try {
+      const baseLoaded = yaml.load(data.defaultBaseYaml);
+      if (isPlainObject(baseLoaded)) {
+        baseObj = { ...baseLoaded };
+      } else {
+        issues.push({ level: 'error', message: '全局基础 YAML 模板根节点必须是键值对对象' });
+      }
+    } catch (err) {
+      issues.push({
+        level: 'error',
+        message: `全局基础 YAML 模板语法错误: ${err instanceof Error ? err.message : String(err)}`,
+      });
     }
-  } catch (err) {
-    issues.push({
-      level: 'error',
-      message: `基础 YAML 模板语法错误: ${err instanceof Error ? err.message : String(err)}`,
-    });
+    try {
+      const overrideLoaded = yaml.load(customYamlText);
+      if (isPlainObject(overrideLoaded)) {
+        baseObj = deepMergeYaml(baseObj, overrideLoaded);
+      } else {
+        issues.push({ level: 'error', message: '方案覆盖 YAML 根节点必须是键值对对象' });
+      }
+    } catch (err) {
+      issues.push({
+        level: 'error',
+        message: `方案覆盖 YAML 语法错误: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  } else {
+    const baseYamlText = customYamlText || data.defaultBaseYaml;
+    try {
+      const loaded = yaml.load(baseYamlText);
+      if (isPlainObject(loaded)) {
+        baseObj = { ...loaded };
+      } else {
+        issues.push({ level: 'error', message: '基础 YAML 模板根节点必须是键值对对象' });
+      }
+    } catch (err) {
+      issues.push({
+        level: 'error',
+        message: `基础 YAML 模板语法错误: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   }
 
   delete baseObj['rule-providers'];
@@ -899,8 +1005,9 @@ export function composeProfile(
       }
       if (ui.expire && ui.expire > 0) {
         hasAny = true;
-        if (earliestExpire === undefined || ui.expire < earliestExpire) {
-          earliestExpire = ui.expire;
+        const expSec = Math.floor(normalizeExpireMs(ui.expire) / 1000);
+        if (earliestExpire === undefined || expSec < earliestExpire) {
+          earliestExpire = expSec;
         }
       }
     }

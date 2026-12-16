@@ -1,17 +1,13 @@
 services:
   subforge:
-    # 推荐直接拉取 GitHub Actions 预构建的多架构镜像（省去国内机本地构建开销）：
-    # image: ghcr.io/x1bf52/subforge:latest
-    build:
-      context: .
-      args:
-        # 国内机器本地构建可按需通过 .env 指定镜像源（默认官方源）：
-        NODE_IMAGE: ${NODE_IMAGE:-node:24-alpine}
-        NPM_REGISTRY: ${NPM_REGISTRY:-}
+    # 默认直接拉取 GitHub Actions 预构建的多架构镜像 (linux/amd64, linux/arm64)
+    # 如需本地从源码构建，请运行：docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+    image: ghcr.io/x1bf52/subforge:${SUBFORGE_VERSION:-latest}
     container_name: subforge
     restart: unless-stopped
     init: true
     ports:
+      # 若部署在 Nginx / Caddy / Cloudflare Tunnel 之后，建议改为 "127.0.0.1:${PORT:-8787}:8787"
       - "${PORT:-8787}:8787"
     environment:
       - PORT=8787

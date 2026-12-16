@@ -301,7 +301,7 @@ function buildStages(
 
 export function analyzeRulePipeline(
   profile: ProfileRecord,
-  data: ComposeContextData = loadComposeContextData(),
+  data: ComposeContextData = loadComposeContextData({ rulesetIds: profile.ruleset_ids }),
 ): {
   stages: RulePipelineStage[];
   totalEffectiveRules: number;
@@ -418,7 +418,7 @@ export function simulateRuleMatch(
   profile: ProfileRecord,
   rawQuery: string,
   explicitType?: string,
-  data: ComposeContextData = loadComposeContextData(),
+  data: ComposeContextData = loadComposeContextData({ rulesetIds: profile.ruleset_ids }),
 ): RuleSimulationResult {
   // Normalize URL input if user pastes https://api.openai.com/v1/...
   let query = rawQuery.trim();

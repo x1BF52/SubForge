@@ -330,23 +330,38 @@ function runSchemaMigrations(db: DatabaseSync): void {
   ensureColumn('profiles', 'include_custom_rules', 'include_custom_rules INTEGER NOT NULL DEFAULT 1');
   ensureColumn('profiles', 'node_include_regex', "node_include_regex TEXT NOT NULL DEFAULT ''");
   ensureColumn('profiles', 'node_exclude_regex', "node_exclude_regex TEXT NOT NULL DEFAULT ''");
+  ensureColumn('profiles', 'base_yaml_mode', "base_yaml_mode TEXT NOT NULL DEFAULT 'replace'");
 
   // Custom rules: top (before rulesets) vs bottom (after rulesets, before MATCH)
   ensureColumn('custom_rules', 'position', "position TEXT NOT NULL DEFAULT 'top'");
 
-  // Unified interleaved rule pipeline order across custom_rules and rulesets
+  // Unified interleaved rule pipeline order across custom_rules and rulesets (transactional)
   const crCols = db.prepare('PRAGMA table_info("custom_rules")').all() as { name: string }[];
   if (!crCols.some((c) => c.name === 'flow_order')) {
-    db.exec('ALTER TABLE "custom_rules" ADD COLUMN flow_order INTEGER NOT NULL DEFAULT 0');
-    db.exec(`
-      UPDATE custom_rules
-      SET flow_order = CASE WHEN position = 'bottom' THEN 200000 + sort_order ELSE 1000 + sort_order END
-    `);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('ALTER TABLE "custom_rules" ADD COLUMN flow_order INTEGER NOT NULL DEFAULT 0');
+      db.exec(`
+        UPDATE custom_rules
+        SET flow_order = CASE WHEN position = 'bottom' THEN 200000 + sort_order ELSE 1000 + sort_order END
+      `);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
   const rsCols = db.prepare('PRAGMA table_info("rulesets")').all() as { name: string }[];
   if (!rsCols.some((c) => c.name === 'flow_order')) {
-    db.exec('ALTER TABLE "rulesets" ADD COLUMN flow_order INTEGER NOT NULL DEFAULT 100000');
-    db.exec('UPDATE rulesets SET flow_order = 100000 + sort_order * 10');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('ALTER TABLE "rulesets" ADD COLUMN flow_order INTEGER NOT NULL DEFAULT 100000');
+      db.exec('UPDATE rulesets SET flow_order = 100000 + sort_order * 10');
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 }
 
@@ -525,21 +540,90 @@ function mapChainProxy(row: Record<string, unknown>): ChainProxyRecord {
   };
 }
 
-export function listRulesets(): RulesetRecord[] {
+const RULESET_META_COLS = `
+  id, name, url, target, format, enabled, use_mirror, fetch_proxy, no_resolve,
+  rule_count, last_sync_at, last_status, last_error, sort_order, flow_order, created_at, updated_at
+`;
+
+export function listRulesetMetadata(): RulesetRecord[] {
+  const rows = getDb()
+    .prepare(`SELECT ${RULESET_META_COLS} FROM rulesets ORDER BY flow_order ASC, sort_order ASC, created_at ASC`)
+    .all() as Record<string, unknown>[];
+  return rows.map((row) => mapRuleset(row, false));
+}
+
+export function listRulesets(onlyIds?: string[]): RulesetRecord[] {
+  if (Array.isArray(onlyIds) && onlyIds.length > 0) {
+    const placeholders = onlyIds.map(() => '?').join(', ');
+    const rows = getDb()
+      .prepare(
+        `SELECT * FROM rulesets WHERE id IN (${placeholders}) ORDER BY flow_order ASC, sort_order ASC, created_at ASC`,
+      )
+      .all(...onlyIds) as Record<string, unknown>[];
+    return rows.map((row) => mapRuleset(row, true));
+  }
   const rows = getDb()
     .prepare('SELECT * FROM rulesets ORDER BY flow_order ASC, sort_order ASC, created_at ASC')
     .all() as Record<string, unknown>[];
-  return rows.map(mapRuleset);
+  return rows.map((row) => mapRuleset(row, true));
+}
+
+export function listEnabledRulesets(onlyIds?: string[]): RulesetRecord[] {
+  if (Array.isArray(onlyIds) && onlyIds.length > 0) {
+    const placeholders = onlyIds.map(() => '?').join(', ');
+    const rows = getDb()
+      .prepare(
+        `SELECT * FROM rulesets WHERE enabled = 1 AND id IN (${placeholders}) ORDER BY flow_order ASC, sort_order ASC, created_at ASC`,
+      )
+      .all(...onlyIds) as Record<string, unknown>[];
+    return rows.map((row) => mapRuleset(row, true));
+  }
+  const rows = getDb()
+    .prepare('SELECT * FROM rulesets WHERE enabled = 1 ORDER BY flow_order ASC, sort_order ASC, created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map((row) => mapRuleset(row, true));
+}
+
+export function listSubscriptionIds(onlyEnabled = true): string[] {
+  const sql = onlyEnabled
+    ? 'SELECT id FROM subscriptions WHERE enabled = 1 ORDER BY sort_order ASC, created_at ASC'
+    : 'SELECT id FROM subscriptions ORDER BY sort_order ASC, created_at ASC';
+  return (getDb().prepare(sql).all() as { id: string }[]).map((r) => String(r.id));
+}
+
+export function listRulesetIds(onlyEnabled = true): string[] {
+  const sql = onlyEnabled
+    ? 'SELECT id FROM rulesets WHERE enabled = 1 ORDER BY flow_order ASC, sort_order ASC, created_at ASC'
+    : 'SELECT id FROM rulesets ORDER BY flow_order ASC, sort_order ASC, created_at ASC';
+  return (getDb().prepare(sql).all() as { id: string }[]).map((r) => String(r.id));
+}
+
+export function listDueSubscriptionIds(staleBeforeMs: number): string[] {
+  const rows = getDb()
+    .prepare(
+      'SELECT id FROM subscriptions WHERE enabled = 1 AND (last_sync_at IS NULL OR last_sync_at <= ?) ORDER BY sort_order ASC, created_at ASC',
+    )
+    .all(staleBeforeMs) as { id: string }[];
+  return rows.map((r) => String(r.id));
+}
+
+export function listDueRulesetIds(staleBeforeMs: number): string[] {
+  const rows = getDb()
+    .prepare(
+      'SELECT id FROM rulesets WHERE enabled = 1 AND (last_sync_at IS NULL OR last_sync_at <= ?) ORDER BY flow_order ASC, sort_order ASC, created_at ASC',
+    )
+    .all(staleBeforeMs) as { id: string }[];
+  return rows.map((r) => String(r.id));
 }
 
 export function getRuleset(id: string): RulesetRecord | null {
   const row = getDb()
     .prepare('SELECT * FROM rulesets WHERE id = ?')
     .get(id) as Record<string, unknown> | undefined;
-  return row ? mapRuleset(row) : null;
+  return row ? mapRuleset(row, true) : null;
 }
 
-function mapRuleset(row: Record<string, unknown>): RulesetRecord {
+function mapRuleset(row: Record<string, unknown>, includeCachedRules = true): RulesetRecord {
   return {
     id: String(row.id),
     name: String(row.name),
@@ -550,7 +634,7 @@ function mapRuleset(row: Record<string, unknown>): RulesetRecord {
     use_mirror: Boolean(row.use_mirror),
     fetch_proxy: String(row.fetch_proxy || ''),
     no_resolve: Boolean(row.no_resolve),
-    cached_rules: safeJsonParse<string[]>(row.cached_rules, []),
+    cached_rules: includeCachedRules ? safeJsonParse<string[]>(row.cached_rules, []) : [],
     rule_count: Number(row.rule_count || 0),
     last_sync_at: row.last_sync_at ? Number(row.last_sync_at) : null,
     last_status: (row.last_status as RulesetRecord['last_status']) || 'never',
@@ -667,6 +751,7 @@ function mapProfile(row: Record<string, unknown>): ProfileRecord {
     aggregate_userinfo: Boolean(row.aggregate_userinfo),
     update_interval: Number(row.update_interval || 24),
     custom_base_yaml: String(row.custom_base_yaml || ''),
+    base_yaml_mode: row.base_yaml_mode === 'merge' ? 'merge' : 'replace',
     final_target: String(row.final_target || '🚀 节点选择'),
     strip_group_emoji: Boolean(row.strip_group_emoji),
     strip_node_emoji: Boolean(row.strip_node_emoji),

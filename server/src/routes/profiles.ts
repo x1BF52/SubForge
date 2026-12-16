@@ -9,7 +9,7 @@ import {
   isTokenInUse,
   listProfiles,
 } from '../db/index.js';
-import { composeProfile } from '../services/composer.js';
+import { composeProfile, loadComposeContextData } from '../services/composer.js';
 import { analyzeRulePipeline, simulateRuleMatch } from '../services/ruleMatcher.js';
 
 const VALID_SORT_MODES = new Set(['none', 'region_natural', 'name_natural']);
@@ -81,6 +81,8 @@ profileRoutes.post('/', async (c) => {
   let token = genToken();
   while (isTokenInUse(token)) token = genToken();
 
+  const baseYamlMode = body.base_yaml_mode === 'merge' ? 'merge' : 'replace';
+
   try {
     getDb()
       .prepare(`
@@ -89,9 +91,9 @@ profileRoutes.post('/', async (c) => {
           include_custom_rules, node_include_regex, node_exclude_regex,
           source_order, auto_sort_mode, node_order, pinned_keys, excluded_keys,
           ruleset_ids, group_ids, aggregate_userinfo, update_interval, custom_base_yaml,
-          final_target, strip_group_emoji, strip_node_emoji, force_no_resolve, force_udp,
-          dedupe_nodes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          base_yaml_mode, final_target, strip_group_emoji, strip_node_emoji, force_no_resolve,
+          force_udp, dedupe_nodes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -117,6 +119,7 @@ profileRoutes.post('/', async (c) => {
         body.aggregate_userinfo === false ? 0 : 1,
         Math.max(1, Math.min(720, Number(body.update_interval) || 24)),
         customBaseYaml,
+        baseYamlMode,
         String(body.final_target || '🚀 节点选择'),
         body.strip_group_emoji ? 1 : 0,
         body.strip_node_emoji ? 1 : 0,
@@ -195,6 +198,13 @@ profileRoutes.put('/:id', async (c) => {
     }
   }
 
+  const baseYamlMode =
+    body.base_yaml_mode !== undefined
+      ? body.base_yaml_mode === 'merge'
+        ? 'merge'
+        : 'replace'
+      : existing.base_yaml_mode || 'replace';
+
   try {
     getDb()
       .prepare(`
@@ -203,7 +213,7 @@ profileRoutes.put('/:id', async (c) => {
             include_chains = ?, include_custom_rules = ?, node_include_regex = ?, node_exclude_regex = ?,
             source_order = ?, auto_sort_mode = ?, node_order = ?,
             pinned_keys = ?, excluded_keys = ?, ruleset_ids = ?, group_ids = ?,
-            aggregate_userinfo = ?, update_interval = ?, custom_base_yaml = ?,
+            aggregate_userinfo = ?, update_interval = ?, custom_base_yaml = ?, base_yaml_mode = ?,
             final_target = ?, strip_group_emoji = ?, strip_node_emoji = ?,
             force_no_resolve = ?, force_udp = ?, dedupe_nodes = ?, updated_at = ?
         WHERE id = ?
@@ -258,6 +268,7 @@ profileRoutes.put('/:id', async (c) => {
           ? Math.max(1, Math.min(720, Number(body.update_interval) || 24))
           : existing.update_interval,
         customBaseYaml,
+        baseYamlMode,
         body.final_target !== undefined ? String(body.final_target) : existing.final_target,
         body.strip_group_emoji !== undefined
           ? body.strip_group_emoji
@@ -326,7 +337,7 @@ profileRoutes.get('/:id/nodes', (c) => {
   const profile = getProfile(id);
   if (!profile) return c.json({ error: '方案不存在' }, 404);
 
-  const composed = composeProfile(profile);
+  const composed = composeProfile(profile, loadComposeContextData({ skipRulesets: true }));
   return c.json({
     total: composed.nodes.length,
     activeCount: composed.activeNodes.length,

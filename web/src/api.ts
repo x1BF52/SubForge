@@ -71,10 +71,13 @@ export function getSubExpiryBadge(
   autoExclude = true,
 ): { label: string; tone: 'red' | 'amber' } | null {
   if (!userinfo) return null;
-  if (userinfo.expire && userinfo.expire > 0 && userinfo.expire * 1000 <= Date.now()) {
-    return autoExclude
-      ? { label: '已到期 · 已自动剔除', tone: 'red' }
-      : { label: '已到期', tone: 'amber' };
+  if (userinfo.expire && userinfo.expire > 0) {
+    const expMs = userinfo.expire > 1e12 ? userinfo.expire : userinfo.expire * 1000;
+    if (expMs <= Date.now()) {
+      return autoExclude
+        ? { label: '已到期 · 已自动剔除', tone: 'red' }
+        : { label: '已到期', tone: 'amber' };
+    }
   }
   if (
     userinfo.total &&

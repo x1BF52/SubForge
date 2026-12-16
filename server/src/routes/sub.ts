@@ -122,18 +122,19 @@ function resolveTokenConstantTime(token: string, requiredProfileId?: string): Re
 
 function serveProfile(
   c: Context,
-  resolved: ResolvedTokenTarget,
+  resolveFn: () => ResolvedTokenTarget,
   requestedFormat: string,
 ): Response {
   const start = Date.now();
   const ip = getClientIp(c);
   const ua = (c.req.header('user-agent') || '').slice(0, 240);
   const format = requestedFormat === 'base64' ? 'base64' : 'mihomo';
-  const { profile, managedToken, rejectReason } = resolved;
 
   if (!checkSubRateLimit(ip)) {
     return c.text('Too Many Requests', 429);
   }
+
+  const { profile, managedToken, rejectReason } = resolveFn();
 
   if (rejectReason || !profile || !profile.enabled) {
     // Log at most one invalid/404 attempt per IP per 60s to avoid DB write amplification
@@ -214,6 +215,7 @@ function serveProfile(
     'profile-title': profileTitleHeader,
     ETag: etag,
     'Cache-Control': 'no-cache',
+    Vary: 'Accept-Encoding',
   };
 
   if (userinfoHeader) {
@@ -225,7 +227,6 @@ function serveProfile(
   if (acceptEncoding.includes('gzip') && cachedPayload.gzip) {
     payload = cachedPayload.gzip;
     headers['Content-Encoding'] = 'gzip';
-    headers['Vary'] = 'Accept-Encoding';
   } else {
     payload = decodeCachedPayload(cachedPayload);
   }
@@ -251,7 +252,7 @@ subRoutes.get('/', (c) => {
   const token = c.req.query('token') || '';
   const queryFormat = (c.req.query('format') || '').toLowerCase();
   const format = queryFormat === 'base64' ? 'base64' : 'mihomo';
-  return serveProfile(c, resolveTokenConstantTime(token), format);
+  return serveProfile(c, () => resolveTokenConstantTime(token), format);
 });
 
 // Primary format: /sub/:token/:filename (e.g. /sub/xxx/main.yaml or /sub/xxx/main.txt)
@@ -262,7 +263,7 @@ subRoutes.get('/:token/:filename', (c) => {
   const format =
     queryFormat || (filename.toLowerCase().endsWith('.txt') ? 'base64' : 'mihomo');
 
-  return serveProfile(c, resolveTokenConstantTime(token), format);
+  return serveProfile(c, () => resolveTokenConstantTime(token), format);
 });
 
 // Alternate format: /sub/:slug?token=xxx&format=mihomo|base64
@@ -273,12 +274,14 @@ subRoutes.get('/:slug', (c) => {
   const queryFormat = (c.req.query('format') || '').toLowerCase();
   const format = queryFormat || (rawSlug.toLowerCase().endsWith('.txt') ? 'base64' : 'mihomo');
 
-  if (!token) {
-    return serveProfile(c, { profile: null, managedToken: null }, format);
-  }
-  const profile = getProfileBySlug(slug);
-  if (!profile) {
-    return serveProfile(c, { profile: null, managedToken: null }, format);
-  }
-  return serveProfile(c, resolveTokenConstantTime(token, profile.id), format);
+  return serveProfile(
+    c,
+    () => {
+      if (!token) return { profile: null, managedToken: null };
+      const profile = getProfileBySlug(slug);
+      if (!profile) return { profile: null, managedToken: null };
+      return resolveTokenConstantTime(token, profile.id);
+    },
+    format,
+  );
 });

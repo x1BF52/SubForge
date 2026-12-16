@@ -6,7 +6,7 @@ import {
   getDb,
   getRuleset,
   listCustomRules,
-  listRulesets,
+  listRulesetMetadata,
 } from '../db/index.js';
 import { splitRuleFields, validateCustomRuleInput } from '../parsers/ruleset.js';
 import { parseSubconverterIni } from '../parsers/subconverterIni.js';
@@ -14,10 +14,27 @@ import { syncAllRulesets, syncRuleset } from '../services/sync.js';
 
 const VALID_FORMATS = new Set(['auto', 'classical', 'domain', 'ipcidr', 'list']);
 
+function getGlobalFlowBounds(): { minFlow: number; maxFlow: number } {
+  const db = getDb();
+  const cr = db
+    .prepare('SELECT MIN(flow_order) AS minF, MAX(flow_order) AS maxF FROM custom_rules')
+    .get() as { minF: number | null; maxF: number | null };
+  const rs = db
+    .prepare('SELECT MIN(flow_order) AS minF, MAX(flow_order) AS maxF FROM rulesets')
+    .get() as { minF: number | null; maxF: number | null };
+
+  const mins = [cr.minF, rs.minF].filter((v): v is number => v !== null && Number.isFinite(v));
+  const maxs = [cr.maxF, rs.maxF].filter((v): v is number => v !== null && Number.isFinite(v));
+  return {
+    minFlow: mins.length > 0 ? Math.min(...mins) : 1000,
+    maxFlow: maxs.length > 0 ? Math.max(...maxs) : 200000,
+  };
+}
+
 export const rulesetRoutes = new Hono();
 
 rulesetRoutes.get('/rulesets/catalog', (c) => {
-  const existingUrls = new Set(listRulesets().map((r) => r.url.trim()));
+  const existingUrls = new Set(listRulesetMetadata().map((r) => r.url.trim()));
   return c.json({
     items: RULESET_CATALOG.map((item) => ({
       ...item,
@@ -27,7 +44,7 @@ rulesetRoutes.get('/rulesets/catalog', (c) => {
 });
 
 rulesetRoutes.get('/rulesets', (c) => {
-  const items = listRulesets().map((rs) => ({
+  const items = listRulesetMetadata().map((rs) => ({
     ...rs,
     cached_rules: undefined,
   }));
@@ -121,27 +138,58 @@ rulesetRoutes.put('/rulesets/reorder', async (c) => {
 });
 
 // Unified interleaved pipeline reorder across custom rules ('cr:<id>') and rulesets ('rs:<id>')
+// Preserves the existing sorted flow_order slots of the submitted items so hidden items in other profiles never collide
 rulesetRoutes.put('/rule-pipeline/reorder', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { itemKeys?: string[] };
   const keys = Array.isArray(body.itemKeys) ? body.itemKeys.map(String) : [];
   if (keys.length === 0) return c.json({ error: 'itemKeys 不能为空' }, 400);
 
   const db = getDb();
+  const getCrFlow = db.prepare('SELECT flow_order FROM custom_rules WHERE id = ?');
+  const getRsFlow = db.prepare('SELECT flow_order FROM rulesets WHERE id = ?');
   const updCr = db.prepare('UPDATE custom_rules SET flow_order = ? WHERE id = ?');
   const updRs = db.prepare('UPDATE rulesets SET flow_order = ? WHERE id = ?');
 
   db.exec('BEGIN TRANSACTION');
   try {
-    let seq = 10;
+    const validEntries: { kind: 'cr' | 'rs'; id: string; currentFlow: number }[] = [];
+    const seen = new Set<string>();
     for (const key of keys) {
+      if (seen.has(key)) continue;
       if (key.startsWith('cr:')) {
-        updCr.run(seq, key.slice(3));
-        seq += 10;
+        const id = key.slice(3);
+        const row = getCrFlow.get(id) as { flow_order: number } | undefined;
+        if (row) {
+          seen.add(key);
+          validEntries.push({ kind: 'cr', id, currentFlow: Number(row.flow_order) });
+        }
       } else if (key.startsWith('rs:')) {
-        updRs.run(seq, key.slice(3));
-        seq += 10;
+        const id = key.slice(3);
+        const row = getRsFlow.get(id) as { flow_order: number } | undefined;
+        if (row) {
+          seen.add(key);
+          validEntries.push({ kind: 'rs', id, currentFlow: Number(row.flow_order) });
+        }
       }
     }
+
+    // Collect and strictly-monotonize existing slots so hidden rulesets keep their relative positions
+    const rawSlots = validEntries.map((e) => e.currentFlow).sort((a, b) => a - b);
+    const slots: number[] = [];
+    for (const slot of rawSlots) {
+      const prev = slots[slots.length - 1];
+      slots.push(prev !== undefined && slot <= prev ? prev + 1 : slot);
+    }
+
+    validEntries.forEach((entry, idx) => {
+      const nextFlow = slots[idx] ?? (idx + 1) * 10;
+      if (entry.kind === 'cr') {
+        updCr.run(nextFlow, entry.id);
+      } else {
+        updRs.run(nextFlow, entry.id);
+      }
+    });
+
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -439,26 +487,8 @@ rulesetRoutes.post('/custom-rules', async (c) => {
     .get() as { m: number };
   const id = genId('cr');
   const position = body.position === 'bottom' ? 'bottom' : 'top';
-  const flowOrder =
-    position === 'bottom'
-      ? Math.max(
-          200000,
-          Number(
-            (
-              getDb()
-                .prepare('SELECT COALESCE(MAX(flow_order), 200000) AS m FROM custom_rules')
-                .get() as { m: number }
-            ).m,
-          ),
-          Number(
-            (
-              getDb()
-                .prepare('SELECT COALESCE(MAX(flow_order), 100000) AS m FROM rulesets')
-                .get() as { m: number }
-            ).m,
-          ),
-        ) + 10
-      : 1000 + maxOrderRow.m + 1;
+  const { minFlow, maxFlow } = getGlobalFlowBounds();
+  const flowOrder = position === 'bottom' ? maxFlow + 10 : minFlow - 10;
 
   getDb()
     .prepare(`
@@ -517,22 +547,42 @@ function parseCustomRulesInput(rawText: string): {
   for (const raw of rawLines) {
     const trimmed = raw.trim().replace(/^-\s*/, '').replace(/^['"]|['"]$/g, '');
     if (!trimmed || trimmed.startsWith('#') || trimmed === 'rules:') continue;
-    const hashIdx = trimmed.indexOf('#');
-    const rulePart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-    const commentPart = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+    // Only treat '#' preceded by whitespace as inline comment so regex payloads containing '#' stay intact
+    const commentMatch = trimmed.match(/\s+#(.*)$/);
+    const rulePart = commentMatch ? trimmed.slice(0, commentMatch.index).trim() : trimmed;
+    const commentPart = commentMatch ? commentMatch[1] : '';
     const parts = splitRuleFields(rulePart);
     if (parts.length < 3) {
       skipped++;
       continue;
     }
     const ruleType = parts[0].toUpperCase();
-    const payload = parts[1];
-    const target = parts[2];
+    const isRegexRule =
+      ruleType === 'DOMAIN-REGEX' ||
+      ruleType === 'PROCESS-NAME-REGEX' ||
+      ruleType === 'PROCESS-PATH-REGEX';
+
+    let payload: string;
+    let target: string;
+    let noResolve = false;
+    if (isRegexRule && parts.length > 3) {
+      // Preserve commas inside regex quantifiers (e.g. DOMAIN-REGEX,^a{1,3}\.example\.com$,DIRECT)
+      const tail = [...parts.slice(1)];
+      if (tail.length >= 2 && tail[tail.length - 1].toLowerCase() === 'no-resolve') {
+        noResolve = true;
+        tail.pop();
+      }
+      target = tail.pop() || '';
+      payload = tail.join(',');
+    } else {
+      payload = parts[1];
+      target = parts[2];
+      noResolve = parts.slice(3).some((p) => p.toLowerCase() === 'no-resolve');
+    }
     if (validateCustomRuleInput(ruleType, payload, target)) {
       skipped++;
       continue;
     }
-    const noResolve = parts.slice(3).some((p) => p.toLowerCase() === 'no-resolve');
     parsed.push({
       rule_type: ruleType,
       payload,
@@ -566,26 +616,11 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
       .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM custom_rules')
       .get() as { m: number };
     let order = maxOrderRow.m + 1;
+    const { minFlow, maxFlow } = getGlobalFlowBounds();
     let flowBase =
       position === 'bottom'
-        ? Math.max(
-            200000,
-            Number(
-              (
-                db
-                  .prepare('SELECT COALESCE(MAX(flow_order), 200000) AS m FROM custom_rules')
-                  .get() as { m: number }
-              ).m,
-            ),
-            Number(
-              (
-                db
-                  .prepare('SELECT COALESCE(MAX(flow_order), 100000) AS m FROM rulesets')
-                  .get() as { m: number }
-              ).m,
-            ),
-          ) + 10
-        : 1000 + order;
+        ? maxFlow + 10
+        : minFlow - parsed.length * 10;
 
     const insert = db.prepare(`
       INSERT INTO custom_rules (id, rule_type, payload, target, no_resolve, position, comment, enabled, sort_order, flow_order, created_at)
@@ -682,11 +717,12 @@ rulesetRoutes.put('/custom-rules/:id', async (c) => {
         ? 'bottom'
         : 'top';
 
+  const { minFlow, maxFlow } = getGlobalFlowBounds();
   const nextFlowOrder =
     body.position !== undefined && position !== existing.position
       ? position === 'bottom'
-        ? 250000 + Number(existing.sort_order || 0)
-        : 1000 + Number(existing.sort_order || 0)
+        ? maxFlow + 10
+        : minFlow - 10
       : Number(existing.flow_order || 1000);
 
   getDb()

@@ -130,6 +130,7 @@ export interface ProfileItem {
   aggregate_userinfo: boolean;
   update_interval: number;
   custom_base_yaml: string;
+  base_yaml_mode?: 'replace' | 'merge';
   final_target: string;
   strip_group_emoji: boolean;
   strip_node_emoji: boolean;

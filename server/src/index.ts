@@ -113,27 +113,34 @@ export function createApp(): Hono {
   // Public subscription delivery endpoints (token authenticated)
   app.route('/sub', subRoutes);
 
-  // Body size limit (4MB) & CSRF Origin check for API endpoints
-  app.use(
-    '/api/*',
-    bodyLimit({
-      maxSize: 4 * 1024 * 1024,
-      onError: (c) => c.json({ error: '请求体过大（上限 4MB）' }, 413),
-    }),
-  );
+  // Body size limit (20MB for backup restore, 4MB for regular API endpoints) & CSRF Origin check
+  app.use('/api/*', async (c, next) => {
+    const limit = c.req.path === '/api/system/restore' ? 20 * 1024 * 1024 : 4 * 1024 * 1024;
+    const label = c.req.path === '/api/system/restore' ? '20MB' : '4MB';
+    return bodyLimit({
+      maxSize: limit,
+      onError: (ctx) => ctx.json({ error: `请求体过大（上限 ${label}）` }, 413),
+    })(c, next);
+  });
   app.use('/api/*', verifyCsrfOrigin);
 
   // Auth endpoints
   app.route('/api/auth', authRoutes);
 
-  // Protected admin API routes + auto-invalidate subscription cache on mutating requests
+  // Protected admin API routes + auto-invalidate subscription cache on content-affecting mutations
   app.use('/api/*', async (c, next) => {
     if (c.req.path.startsWith('/api/auth/')) return next();
     const res = await requireAuth(c, next);
     const method = c.req.method.toUpperCase();
+    const nonContentMutation =
+      c.req.path.endsWith('/simulate-rule') ||
+      c.req.path === '/api/system/logs' ||
+      c.req.path.startsWith('/api/tokens') ||
+      c.req.path.endsWith('/sync') ||
+      c.req.path.endsWith('/sync-all');
     if (
       (method === 'POST' || method === 'PUT' || method === 'DELETE') &&
-      !c.req.path.endsWith('/simulate-rule') &&
+      !nonContentMutation &&
       c.res.status < 400
     ) {
       bumpConfigVersion();

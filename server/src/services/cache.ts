@@ -30,8 +30,8 @@ export function bumpConfigVersion(): void {
 }
 
 function makeEtag(buf: Buffer): string {
-  const hash = crypto.createHash('sha1').update(buf).digest('base64url').slice(0, 16);
-  return `"v${configVersion}-${hash}"`;
+  const hash = crypto.createHash('sha1').update(buf).digest('base64url').slice(0, 20);
+  return `"${hash}"`;
 }
 
 function packPayload(content: string): CachedPayload {

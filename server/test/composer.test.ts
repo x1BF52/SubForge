@@ -363,10 +363,14 @@ describe('Mihomo Composer Engine', () => {
       'proxy-groups': { name: string; proxies: string[] }[];
     };
 
-    // Broken dialer-proxy was stripped so Mihomo won't fail to load
+    // Cloned chain node with broken dialer-proxy is safely dropped instead of silently falling back to direct landing
     const broken = parsed.proxies.find((p) => p.name === '🔗 失效链式');
-    assert.ok(broken);
-    assert.equal(broken['dialer-proxy'], undefined);
+    assert.equal(broken, undefined);
+    assert.ok(
+      !parsed['proxy-groups'].some((g) => g.proxies.includes('🔗 失效链式')),
+      'dropped chain node must also be removed from proxy-groups',
+    );
+    assert.ok(result.issues.some((i) => i.message.includes('安全剔除该链式节点')));
 
     // HK group must NOT contain the chain node that dials HK group
     const hkGroup = parsed['proxy-groups'].find((g) => g.name === '🇭🇰 香港节点')!;
@@ -663,5 +667,44 @@ describe('Mihomo Composer Engine', () => {
     ctx.subscriptions[1].userinfo = { upload: 10, download: 10, total: 1000, expire: Date.now() - 60_000 };
     const composed3 = composeProfile(makeProfile({ include_custom_nodes: false, include_chains: false }), ctx);
     assert.ok(!composed3.activeNodes.some((n) => n.proxy.name === '[EXP] EXPIRED 1'));
+  });
+
+  it('supports field-level recursive merge mode for profile base YAML overrides', () => {
+    const ctx = makeContext();
+    const routerOverride = `
+allow-lan: true
+find-process-mode: off
+log-level: warning
+dns:
+  listen: 0.0.0.0:1053
+  fake-ip-range: 198.19.128.1/17
+  fake-ip-filter-mode: rule
+sniffer: null
+`;
+    const composed = composeProfile(
+      makeProfile({
+        base_yaml_mode: 'merge',
+        custom_base_yaml: routerOverride,
+      }),
+      ctx,
+    );
+    assert.equal(
+      composed.issues.filter((i) => i.level === 'error').length,
+      0,
+    );
+    const parsed = yaml.load(composed.yaml) as Record<string, any>;
+    // Overridden fields
+    assert.equal(parsed['allow-lan'], true);
+    assert.equal(parsed['find-process-mode'], 'off');
+    assert.equal(parsed['log-level'], 'warning');
+    assert.equal(parsed.dns.listen, '0.0.0.0:1053');
+    assert.equal(parsed.dns['fake-ip-range'], '198.19.128.1/17');
+    assert.equal(parsed.dns['fake-ip-filter-mode'], 'rule');
+    // Deleted via null
+    assert.equal('sniffer' in parsed, false);
+    // Inherited from global default base template
+    assert.equal(parsed['mixed-port'], 7890);
+    assert.equal(parsed.dns['enhanced-mode'], 'fake-ip');
+    assert.ok(Array.isArray(parsed.dns.nameserver) && parsed.dns.nameserver.length > 0);
   });
 });

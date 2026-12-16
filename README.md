@@ -132,7 +132,7 @@ cp .env.example .env
 # NPM_REGISTRY=https://registry.npmmirror.com
 # NODE_IMAGE=docker.m.daocloud.io/library/node:24-alpine
 
-docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
 ### 原生 HTTPS / 反向代理 / Cloudflare Tunnel

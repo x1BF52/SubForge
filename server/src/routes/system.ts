@@ -8,11 +8,11 @@ import {
   listCustomRules,
   listProfiles,
   listProxyGroups,
-  listRulesets,
+  listRulesetMetadata,
   listSubscriptions,
   setSetting,
 } from '../db/index.js';
-import { processSubscriptionNodes } from '../services/composer.js';
+import { getSubscriptionUnavailableReason, processSubscriptionNodes } from '../services/composer.js';
 
 export const systemRoutes = new Hono();
 
@@ -20,7 +20,7 @@ systemRoutes.get('/dashboard', (c) => {
   const subs = listSubscriptions();
   const customNodes = listCustomNodes();
   const chains = listChainProxies();
-  const rulesets = listRulesets();
+  const rulesets = listRulesetMetadata();
   const customRules = listCustomRules();
   const groups = listProxyGroups();
   const profiles = listProfiles();
@@ -29,7 +29,8 @@ systemRoutes.get('/dashboard', (c) => {
   let totalSubNodes = 0;
   const subSummaries = subs.map((s) => {
     const filteredCount = processSubscriptionNodes(s).nodes.length;
-    if (s.enabled) totalSubNodes += filteredCount;
+    const unavailableReason = getSubscriptionUnavailableReason(s);
+    if (s.enabled && !unavailableReason) totalSubNodes += filteredCount;
     return {
       id: s.id,
       name: s.name,
@@ -37,6 +38,7 @@ systemRoutes.get('/dashboard', (c) => {
       raw_node_count: s.raw_node_count,
       filtered_node_count: filteredCount,
       auto_exclude_expired: s.auto_exclude_expired,
+      unavailable_reason: unavailableReason,
       userinfo: s.userinfo,
       last_sync_at: s.last_sync_at,
       last_status: s.last_status,
@@ -126,8 +128,20 @@ systemRoutes.put('/settings', async (c) => {
 });
 
 systemRoutes.get('/backup', (c) => {
+  const includeCache = c.req.query('includeCache') === '1';
+  const rawSubs = getDb().prepare('SELECT * FROM subscriptions').all() as Record<string, unknown>[];
+  const rawRulesets = getDb().prepare('SELECT * FROM rulesets').all() as Record<string, unknown>[];
+
+  const subscriptions = includeCache
+    ? rawSubs
+    : rawSubs.map((row) => ({ ...row, cached_nodes: '[]', raw_node_count: 0, last_sync_at: null, last_status: 'never' }));
+  const rulesets = includeCache
+    ? rawRulesets
+    : rawRulesets.map((row) => ({ ...row, cached_rules: '[]', rule_count: 0, last_sync_at: null, last_status: 'never' }));
+
   const backup = {
     version: 1,
+    includeCache,
     exportedAt: new Date().toISOString(),
     settings: {
       base_template_yaml: getSetting('base_template_yaml', ''),
@@ -136,10 +150,10 @@ systemRoutes.get('/backup', (c) => {
       auto_sync_interval_min: getSetting('auto_sync_interval_min', '360'),
       ruleset_sync_interval_min: getSetting('ruleset_sync_interval_min', '1440'),
     },
-    subscriptions: getDb().prepare('SELECT * FROM subscriptions').all(),
+    subscriptions,
     custom_nodes: getDb().prepare('SELECT * FROM custom_nodes').all(),
     chain_proxies: getDb().prepare('SELECT * FROM chain_proxies').all(),
-    rulesets: getDb().prepare('SELECT * FROM rulesets').all(),
+    rulesets,
     custom_rules: getDb().prepare('SELECT * FROM custom_rules').all(),
     proxy_groups: getDb().prepare('SELECT * FROM proxy_groups').all(),
     profiles: getDb().prepare('SELECT * FROM profiles').all(),
@@ -147,7 +161,8 @@ systemRoutes.get('/backup', (c) => {
   };
 
   c.header('Cache-Control', 'no-store');
-  c.header('Content-Disposition', `attachment; filename="subforge-backup-${Date.now()}.json"`);
+  const suffix = includeCache ? 'full' : 'config';
+  c.header('Content-Disposition', `attachment; filename="subforge-backup-${suffix}-${Date.now()}.json"`);
   return c.json(backup);
 });
 
@@ -245,8 +260,8 @@ systemRoutes.post('/restore', async (c) => {
         }
         continue;
       }
-      if (rows.length > 2000) {
-        throw new Error(`表 ${table} 行数超出上限 (2000)`);
+      if (rows.length > 20000) {
+        throw new Error(`表 ${table} 行数超出上限 (20000)`);
       }
       db.exec(`DELETE FROM "${table}"`);
       for (const row of rows) {

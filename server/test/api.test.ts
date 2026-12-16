@@ -334,6 +334,70 @@ custom_proxy_group=全球直连\`select\`[]DIRECT
     const rotated = ((await res.json()) as { item: { token: string } }).item;
     assert.notEqual(rotated.token, 'tok-lite-114');
 
+    // 15. Adding a new 'top' custom rule after .ini import still lands BEFORE all rulesets
+    res = await app.request('/api/custom-rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        rule_type: 'DOMAIN-SUFFIX',
+        payload: 'top-override.example',
+        target: '漏网之鱼',
+        position: 'top',
+      }),
+    });
+    assert.equal(res.status, 201);
+
+    // Bulk import regex rule with commas in quantifier and inline comment
+    res = await app.request('/api/custom-rules/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        text: 'DOMAIN-REGEX,^sub[0-9]{1,3}\\.example\\.com$,漏网之鱼 # keep comment',
+        mode: 'append',
+        position: 'top',
+      }),
+    });
+    assert.equal(res.status, 201);
+    const bulkBody = (await res.json()) as {
+      added: number;
+      items: { rule_type: string; payload: string; flow_order: number }[];
+    };
+    assert.equal(bulkBody.added, 1);
+    const regexRule = bulkBody.items.find((r) => r.rule_type === 'DOMAIN-REGEX');
+    assert.equal(regexRule?.payload, '^sub[0-9]{1,3}\\.example\\.com$');
+
+    // Check pipeline: newly added top rules are genuinely ahead of the imported ruleset
+    res = await app.request(`/api/profiles/${main.id}/rule-pipeline`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+    const afterTopPipeline = (await res.json()) as {
+      stages: { kind: string; itemKeys: string[] }[];
+    };
+    assert.equal(afterTopPipeline.stages[0].kind, 'custom_rules');
+
+    // 16. Lightweight config backup strips heavy caches and restores cleanly (including profile_tokens)
+    res = await app.request('/api/system/backup', { headers: { Cookie: cookiePair } });
+    assert.equal(res.status, 200);
+    const backupJson = (await res.json()) as {
+      version: number;
+      includeCache: boolean;
+      profile_tokens: unknown[];
+      rulesets: { cached_rules: string }[];
+    };
+    assert.equal(backupJson.version, 1);
+    assert.equal(backupJson.includeCache, false);
+    assert.ok(backupJson.profile_tokens.length >= 1);
+    assert.ok(backupJson.rulesets.every((r) => r.cached_rules === '[]'));
+
+    res = await app.request('/api/system/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify(backupJson),
+    });
+    assert.equal(res.status, 200);
+
+    // Managed token survived backup -> restore round-trip
     res = await app.request(`/api/tokens/${tokLite.id}`, {
       method: 'DELETE',
       headers: { Cookie: cookiePair },

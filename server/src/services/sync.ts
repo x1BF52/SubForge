@@ -3,8 +3,10 @@ import {
   getRuleset,
   getSetting,
   getSubscription,
-  listRulesets,
-  listSubscriptions,
+  listDueRulesetIds,
+  listDueSubscriptionIds,
+  listRulesetIds,
+  listSubscriptionIds,
 } from '../db/index.js';
 import { parseRulesetContent } from '../parsers/ruleset.js';
 import { parseSubscriptionContent, parseUserinfoHeader } from '../parsers/subscription.js';
@@ -20,6 +22,26 @@ function sanitizeErrorMessage(err: unknown): string {
 
 const inFlightSubSyncs = new Map<string, Promise<SyncSubscriptionResult>>();
 const inFlightRsSyncs = new Map<string, Promise<SyncRulesetResult>>();
+
+// Exponential backoff for background scheduler retries: 5m -> 15m -> 1h -> 3h
+const BACKOFF_STEPS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000, 180 * 60_000];
+const retryBackoff = new Map<string, { failures: number; nextRetryAt: number }>();
+
+function recordSyncFailure(key: string): void {
+  const prev = retryBackoff.get(key);
+  const failures = (prev?.failures || 0) + 1;
+  const delay = BACKOFF_STEPS_MS[Math.min(failures - 1, BACKOFF_STEPS_MS.length - 1)];
+  retryBackoff.set(key, { failures, nextRetryAt: Date.now() + delay });
+}
+
+function clearSyncBackoff(key: string): void {
+  retryBackoff.delete(key);
+}
+
+function isInBackoff(key: string, now: number): boolean {
+  const state = retryBackoff.get(key);
+  return Boolean(state && now < state.nextRetryAt);
+}
 
 export interface SyncSubscriptionResult {
   ok: boolean;
@@ -69,22 +91,35 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
         ? { ...(sub.userinfo || {}), ...parsedUserinfo }
         : sub.userinfo;
 
+    // Guard against concurrent URL edit while fetch was in flight
+    const latest = getSubscription(id);
+    if (!latest || latest.url !== sub.url) {
+      return {
+        ok: false,
+        subscription: latest || sub,
+        nodeCount: (latest || sub).cached_nodes.length,
+        error: '同步期间订阅地址已变更，已放弃写入旧结果',
+      };
+    }
+
+    const nextNodesJson = JSON.stringify(nodes);
+    const prevNodesJson = JSON.stringify(sub.cached_nodes);
+    const nextUserinfoJson = JSON.stringify(mergedUserinfo);
+    const prevUserinfoJson = JSON.stringify(sub.userinfo);
+    const contentChanged = nextNodesJson !== prevNodesJson || nextUserinfoJson !== prevUserinfoJson;
+
     getDb()
       .prepare(`
         UPDATE subscriptions
         SET cached_nodes = ?, raw_node_count = ?, userinfo = ?, last_sync_at = ?, last_status = 'ok', last_error = '', updated_at = ?
         WHERE id = ?
       `)
-      .run(
-        JSON.stringify(nodes),
-        nodes.length,
-        JSON.stringify(mergedUserinfo),
-        now,
-        now,
-        id,
-      );
+      .run(nextNodesJson, nodes.length, nextUserinfoJson, now, now, id);
 
-    bumpConfigVersion();
+    clearSyncBackoff(`sub:${id}`);
+    if (contentChanged) {
+      bumpConfigVersion();
+    }
 
     return {
       ok: true,
@@ -96,6 +131,7 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
     };
   } catch (err) {
     const message = sanitizeErrorMessage(err);
+    recordSyncFailure(`sub:${id}`);
     getDb()
       .prepare(`
         UPDATE subscriptions
@@ -122,10 +158,10 @@ export function syncSubscription(id: string): Promise<SyncSubscriptionResult> {
 }
 
 export async function syncAllSubscriptions(onlyEnabled = true): Promise<SyncSubscriptionResult[]> {
-  const subs = listSubscriptions().filter((s) => !onlyEnabled || s.enabled);
+  const ids = listSubscriptionIds(onlyEnabled);
   const results: SyncSubscriptionResult[] = [];
-  for (const sub of subs) {
-    results.push(await syncSubscription(sub.id));
+  for (const id of ids) {
+    results.push(await syncSubscription(id));
   }
   return results;
 }
@@ -165,15 +201,42 @@ async function doSyncRuleset(id: string): Promise<SyncRulesetResult> {
       throw new Error('未解析出任何有效规则（已保留上次缓存）');
     }
 
+    // Abnormal shrinkage protection for large rulesets (e.g. upstream returned error page with a few parseable lines)
+    if (rs.rule_count >= 100 && rules.length < Math.min(50, Math.floor(rs.rule_count * 0.1))) {
+      throw new Error(
+        `规则数量异常骤降（原 ${rs.rule_count} 条 → 新 ${rules.length} 条），已拒绝覆盖并保留上次缓存`,
+      );
+    }
+
+    // Guard against concurrent URL/format edit while fetch was in flight
+    const latest = getDb()
+      .prepare('SELECT url, format FROM rulesets WHERE id = ?')
+      .get(id) as { url: string; format: string } | undefined;
+    if (!latest || latest.url !== rs.url || latest.format !== rs.format) {
+      return {
+        ok: false,
+        ruleset: getRuleset(id) || rs,
+        ruleCount: rs.rule_count,
+        error: '同步期间规则集配置已变更，已放弃写入旧结果',
+      };
+    }
+
+    const nextRulesJson = JSON.stringify(rules);
+    const prevRulesJson = JSON.stringify(rs.cached_rules);
+    const contentChanged = nextRulesJson !== prevRulesJson;
+
     getDb()
       .prepare(`
         UPDATE rulesets
         SET cached_rules = ?, rule_count = ?, last_sync_at = ?, last_status = 'ok', last_error = '', updated_at = ?
         WHERE id = ?
       `)
-      .run(JSON.stringify(rules), rules.length, now, now, id);
+      .run(nextRulesJson, rules.length, now, now, id);
 
-    bumpConfigVersion();
+    clearSyncBackoff(`rs:${id}`);
+    if (contentChanged) {
+      bumpConfigVersion();
+    }
 
     return {
       ok: true,
@@ -182,6 +245,7 @@ async function doSyncRuleset(id: string): Promise<SyncRulesetResult> {
     };
   } catch (err) {
     const message = sanitizeErrorMessage(err);
+    recordSyncFailure(`rs:${id}`);
     getDb()
       .prepare(`
         UPDATE rulesets
@@ -208,10 +272,10 @@ export function syncRuleset(id: string): Promise<SyncRulesetResult> {
 }
 
 export async function syncAllRulesets(onlyEnabled = true): Promise<SyncRulesetResult[]> {
-  const rulesets = listRulesets().filter((r) => !onlyEnabled || r.enabled);
+  const ids = listRulesetIds(onlyEnabled);
   const results: SyncRulesetResult[] = [];
-  for (const rs of rulesets) {
-    results.push(await syncRuleset(rs.id));
+  for (const id of ids) {
+    results.push(await syncRuleset(id));
   }
   return results;
 }
@@ -231,20 +295,18 @@ export function startBackgroundScheduler(): void {
       const rsIntervalMin = Math.max(0, Number(getSetting('ruleset_sync_interval_min', '1440')) || 0);
 
       if (subIntervalMin > 0) {
-        const staleSubs = listSubscriptions().filter(
-          (s) => s.enabled && (!s.last_sync_at || current - s.last_sync_at >= subIntervalMin * 60_000),
-        );
-        for (const s of staleSubs) {
-          await syncSubscription(s.id);
+        const dueSubIds = listDueSubscriptionIds(current - subIntervalMin * 60_000);
+        for (const id of dueSubIds) {
+          if (isInBackoff(`sub:${id}`, current)) continue;
+          await syncSubscription(id);
         }
       }
 
       if (rsIntervalMin > 0) {
-        const staleRulesets = listRulesets().filter(
-          (r) => r.enabled && (!r.last_sync_at || current - r.last_sync_at >= rsIntervalMin * 60_000),
-        );
-        for (const r of staleRulesets) {
-          await syncRuleset(r.id);
+        const dueRsIds = listDueRulesetIds(current - rsIntervalMin * 60_000);
+        for (const id of dueRsIds) {
+          if (isInBackoff(`rs:${id}`, current)) continue;
+          await syncRuleset(id);
         }
       }
     } catch (err) {

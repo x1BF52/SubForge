@@ -72,8 +72,8 @@ async function changePassword() {
   }
 }
 
-function downloadBackup() {
-  window.location.href = '/api/system/backup';
+function downloadBackup(includeCache = false) {
+  window.location.href = includeCache ? '/api/system/backup?includeCache=1' : '/api/system/backup';
 }
 
 function triggerRestore() {
@@ -85,14 +85,24 @@ async function handleRestoreFile(e: Event) {
   const file = input.files?.[0];
   if (!file) return;
   try {
+    if (file.size > 20 * 1024 * 1024) {
+      throw new Error('备份文件过大（上限 20MB），请使用不含缓存的配置备份');
+    }
     const text = await file.text();
-    const json = JSON.parse(text);
-    if (!confirm('导入备份将覆盖当前所有订阅、节点、规则、策略组和方案配置，确定继续？')) {
+    const json = JSON.parse(text) as Record<string, unknown>;
+    if (!json || typeof json !== 'object' || json.version !== 1) {
+      throw new Error('无效的 SubForge 备份文件（缺少 version: 1）');
+    }
+    if (!confirm('导入备份将覆盖当前所有订阅、节点、规则、策略组、方案和 Token，确定继续？')) {
       return;
     }
     await api('/api/system/restore', { method: 'POST', body: json });
-    notify('备份已恢复，正在刷新页面');
-    setTimeout(() => window.location.reload(), 800);
+    notify(
+      json.includeCache === false
+        ? '配置已恢复，正在刷新（请在概览/规则集页点击同步以重新拉取缓存）'
+        : '备份已恢复，正在刷新页面',
+    );
+    setTimeout(() => window.location.reload(), 900);
   } catch (err) {
     notify(err instanceof Error ? err.message : '备份恢复失败', 'error');
   } finally {
@@ -195,12 +205,16 @@ onMounted(load);
     <div class="card p-4 sm:p-5 space-y-4">
       <h3 class="text-sm font-semibold text-slate-800">数据备份与维护</h3>
       <p class="text-xs text-slate-500">
-        导出包含全部机场配置、自建节点、链式代理、规则集、自定义规则、策略组、订阅方案和 Token 的 JSON 文件，方便跨机器一键迁移。
+        默认「配置备份」仅导出全部结构配置与凭据（几十 KB，不含可重新拉取的十万级规则缓存），迁移最稳；也支持导出含缓存的完整备份。
       </p>
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="btn btn-secondary btn-sm" @click="downloadBackup">
+        <button type="button" class="btn btn-primary btn-sm" @click="downloadBackup(false)">
           <Download class="h-3.5 w-3.5" />
-          导出 JSON 备份
+          导出配置备份（推荐）
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" @click="downloadBackup(true)">
+          <Download class="h-3.5 w-3.5" />
+          导出完整备份（含缓存）
         </button>
         <button type="button" class="btn btn-secondary btn-sm" @click="triggerRestore">
           <Upload class="h-3.5 w-3.5" />

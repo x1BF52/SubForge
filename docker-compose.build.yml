@@ -1,0 +1,8 @@
+services:
+  subforge:
+    build:
+      context: .
+      args:
+        # 国内机器本地构建可按需通过 .env 指定镜像源（默认官方源）：
+        NODE_IMAGE: ${NODE_IMAGE:-node:24-alpine}
+        NPM_REGISTRY: ${NPM_REGISTRY:-}

@@ -63,6 +63,7 @@ const form = ref({
   update_interval: 24,
   final_target: '🚀 节点选择',
   custom_base_yaml: '',
+  base_yaml_mode: 'replace' as 'replace' | 'merge',
   strip_group_emoji: false,
   strip_node_emoji: false,
   force_no_resolve: false,
@@ -264,6 +265,7 @@ function openCreate() {
     update_interval: 24,
     final_target: groups.value[0]?.name || 'DIRECT',
     custom_base_yaml: '',
+    base_yaml_mode: 'replace',
     strip_group_emoji: false,
     strip_node_emoji: false,
     force_no_resolve: false,
@@ -292,6 +294,7 @@ function openEdit(p: ProfileItem) {
     update_interval: p.update_interval,
     final_target: p.final_target,
     custom_base_yaml: p.custom_base_yaml,
+    base_yaml_mode: p.base_yaml_mode || 'replace',
     strip_group_emoji: p.strip_group_emoji,
     strip_node_emoji: p.strip_node_emoji,
     force_no_resolve: p.force_no_resolve,
@@ -968,14 +971,23 @@ onMounted(load);
           </div>
         </div>
 
-        <div>
-          <label class="mb-1 block text-xs font-medium text-slate-700">方案独立基础 YAML 覆写（可选，留空使用全局模板）</label>
+        <div class="space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="block text-xs font-medium text-slate-700">方案独立基础 YAML 覆写（可选，留空继承全局模板）</label>
+            <select v-model="form.base_yaml_mode" class="select text-xs w-auto py-1">
+              <option value="replace">完整替换全局模板</option>
+              <option value="merge">字段级合并继承全局模板</option>
+            </select>
+          </div>
           <textarea
             v-model="form.custom_base_yaml"
             rows="4"
             class="input font-mono text-xs"
-            placeholder="留空则继承全局 Mihomo 基础模板"
+            :placeholder="form.base_yaml_mode === 'merge' ? '仅填写需覆写的字段，如：\nallow-lan: true\nfind-process-mode: off\ndns:\n  fake-ip-range: 198.19.128.1/17' : '留空则继承全局 Mihomo 基础模板'"
           />
+          <p v-if="form.base_yaml_mode === 'merge'" class="text-[11px] text-slate-400">
+            字段级合并会递归合并到全局基础模板（数组整体覆盖，值写 <code class="font-mono">null</code> 可删除全局字段）。
+          </p>
         </div>
       </div>
       <template #footer>
