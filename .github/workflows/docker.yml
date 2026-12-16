@@ -29,7 +29,7 @@ jobs:
       - run: npm test
       - name: Verify generated configs with real Mihomo core (mihomo -t)
         run: |
-          MIHOMO_VER="v1.19.10"
+          MIHOMO_VER="v1.19.35"
           curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-amd64-${MIHOMO_VER}.gz" | gunzip > /tmp/mihomo
           chmod +x /tmp/mihomo
           node --input-type=module -e '
