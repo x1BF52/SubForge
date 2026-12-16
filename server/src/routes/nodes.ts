@@ -6,8 +6,15 @@ import type { ProxyNode } from '../types.js';
 
 export const nodeRoutes = new Hono();
 
+function withProxyYaml<T extends { proxy: ProxyNode }>(item: T): T & { proxy_yaml: string } {
+  return {
+    ...item,
+    proxy_yaml: yaml.dump(item.proxy, { lineWidth: -1, noRefs: true, quotingType: '"' }).trim(),
+  };
+}
+
 nodeRoutes.get('/', (c) => {
-  return c.json({ items: listCustomNodes() });
+  return c.json({ items: listCustomNodes().map(withProxyYaml) });
 });
 
 nodeRoutes.post('/import', async (c) => {
@@ -64,7 +71,7 @@ nodeRoutes.post('/import', async (c) => {
     {
       imported: createdIds.length,
       detectedFormat,
-      items: listCustomNodes(),
+      items: listCustomNodes().map(withProxyYaml),
     },
     201,
   );
@@ -92,13 +99,14 @@ nodeRoutes.put('/:id', async (c) => {
         return c.json({ error: '节点 YAML 必须是单个对象' }, 400);
       }
       const obj = parsed as Record<string, unknown>;
-      if (!obj.type || !obj.server || !obj.port) {
-        return c.json({ error: '节点 YAML 必须包含 type / server / port 字段' }, 400);
+      const portNum = Number(obj.port);
+      if (!obj.type || !obj.server || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        return c.json({ error: '节点 YAML 必须包含有效的 type / server / port (1-65535) 字段' }, 400);
       }
       nextProxy = {
         ...(obj as ProxyNode),
         name: String(body.name || obj.name || existing.name).trim(),
-        port: Number(obj.port),
+        port: portNum,
       };
     } catch (err) {
       return c.json(
@@ -108,10 +116,11 @@ nodeRoutes.put('/:id', async (c) => {
     }
   } else if (body.proxy && typeof body.proxy === 'object' && !Array.isArray(body.proxy)) {
     const obj = body.proxy as Record<string, unknown>;
-    if (!obj.type || !obj.server || !Number(obj.port)) {
-      return c.json({ error: '节点对象必须包含有效的 type / server / port 字段' }, 400);
+    const portNum = Number(obj.port);
+    if (!obj.type || !obj.server || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return c.json({ error: '节点对象必须包含有效的 type / server / port (1-65535) 字段' }, 400);
     }
-    nextProxy = { ...body.proxy, port: Number(obj.port) };
+    nextProxy = { ...body.proxy, port: portNum };
   }
 
   const nextName = (body.name !== undefined ? String(body.name).trim() : nextProxy.name) || existing.name;
@@ -136,7 +145,8 @@ nodeRoutes.put('/:id', async (c) => {
       id,
     );
 
-  return c.json({ item: getCustomNode(id) });
+  const updated = getCustomNode(id);
+  return c.json({ item: updated ? withProxyYaml(updated) : null });
 });
 
 nodeRoutes.delete('/:id', (c) => {

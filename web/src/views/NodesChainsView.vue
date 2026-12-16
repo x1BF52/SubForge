@@ -97,38 +97,13 @@ async function submitImport() {
   }
 }
 
-function toSimpleYaml(obj: Record<string, unknown>, indent = 0): string {
-  const pad = ' '.repeat(indent);
-  return Object.entries(obj)
-    .map(([k, v]) => {
-      if (v === null || v === undefined) return `${pad}${k}: null`;
-      if (typeof v === 'object' && !Array.isArray(v)) {
-        const inner = Object.keys(v as Record<string, unknown>).length;
-        return inner === 0 ? `${pad}${k}: {}` : `${pad}${k}:\n${toSimpleYaml(v as Record<string, unknown>, indent + 2)}`;
-      }
-      if (Array.isArray(v)) {
-        return `${pad}${k}: ${JSON.stringify(v)}`;
-      }
-      if (typeof v === 'string') {
-        const needsQuote =
-          /[:#{}[\],&*?|\-><!%@`\r\n]|^\s|\s$/.test(v) ||
-          v === '' ||
-          /^(true|false|null|yes|no|on|off|~)$/i.test(v) ||
-          /^-?\d+(\.\d+)?$/.test(v);
-        return `${pad}${k}: ${needsQuote ? JSON.stringify(v) : v}`;
-      }
-      return `${pad}${k}: ${String(v)}`;
-    })
-    .join('\n');
-}
-
 function openEditNode(item: CustomNodeItem) {
   editingNodeId.value = item.id;
   nodeForm.value = {
     name: item.name,
     enabled: item.enabled,
     dialer_proxy: item.dialer_proxy,
-    proxy_yaml: toSimpleYaml(item.proxy),
+    proxy_yaml: item.proxy_yaml || JSON.stringify(item.proxy, null, 2),
   };
   editNodeOpen.value = true;
 }

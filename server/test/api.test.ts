@@ -457,5 +457,121 @@ custom_proxy_group=全球直连\`select\`[]DIRECT
     };
     assert.ok(dash.runtime.rssMB > 0);
     assert.ok(dash.alerts.some((a) => a.title.includes('自动回退上次有效配置')));
+
+    // Restore valid base template before testing nodes proxy_yaml & INI dryRun/multi-profile protection
+    const { DEFAULT_BASE_TEMPLATE_YAML } = await import('../src/db/defaults.js');
+    getDb()
+      .prepare("UPDATE kv_settings SET value = ? WHERE key = 'base_template_yaml'")
+      .run(DEFAULT_BASE_TEMPLATE_YAML);
+    bumpConfigVersion();
+
+    // 19. Nodes API returns server-serialized js-yaml proxy_yaml
+    res = await app.request('/api/nodes', { headers: { Cookie: cookiePair } });
+    assert.equal(res.status, 200);
+    const nodesList = ((await res.json()) as { items: { proxy_yaml?: string }[] }).items;
+    assert.ok(nodesList.length >= 1);
+    assert.ok(typeof nodesList[0].proxy_yaml === 'string' && nodesList[0].proxy_yaml.includes('type:'));
+
+    // 20. INI import dryRun preview & multi-profile filter preservation
+    const remapIni = [
+      '[custom]',
+      'ruleset=手动选择,clash-domain:https://example.com/keep.yaml',
+      'ruleset=DIRECT,clash-domain:https://example.com/drop.yaml',
+      'ruleset=手动选择,[]FINAL',
+      'custom_proxy_group=手动选择`select`.*',
+      'custom_proxy_group=备用组`select`.*',
+    ].join('\n');
+
+    // Dry-run does not mutate existing rulesets/groups
+    res = await app.request('/api/rulesets/import-ini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({ content: remapIni, dryRun: true }),
+    });
+    assert.equal(res.status, 200);
+    const dryBody = (await res.json()) as {
+      preview: boolean;
+      importedGroups: number;
+      importedRulesets: number;
+      affectedProfiles: { slug: string }[];
+    };
+    assert.equal(dryBody.preview, true);
+    assert.equal(dryBody.importedGroups, 2);
+    assert.equal(dryBody.importedRulesets, 2);
+    assert.ok(dryBody.affectedProfiles.length >= 2);
+
+    // Import once, pin second profile (liteProf) to ONLY the 'keep.yaml' ruleset & '手动选择' group, then re-import and verify remap preserves filters!
+    res = await app.request('/api/rulesets/import-ini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        content: remapIni,
+        replaceGroups: true,
+        replaceRules: true,
+        syncNow: false,
+        resetProfileFilters: true,
+        updateFinalTarget: true,
+      }),
+    });
+    assert.equal(res.status, 201);
+
+    const rsAfterFirst = (
+      (await (await app.request('/api/rulesets', { headers: { Cookie: cookiePair } })).json()) as {
+        items: { id: string; url: string }[];
+      }
+    ).items;
+    const grpAfterFirst = (
+      (await (await app.request('/api/groups', { headers: { Cookie: cookiePair } })).json()) as {
+        items: { id: string; name: string }[];
+      }
+    ).items;
+    const keepRs1 = rsAfterFirst.find((r) => r.url === 'https://example.com/keep.yaml')!;
+    const manualGrp1 = grpAfterFirst.find((g) => g.name === '手动选择')!;
+
+    res = await app.request(`/api/profiles/${liteProf.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        ruleset_ids: [keepRs1.id],
+        group_ids: [manualGrp1.id],
+      }),
+    });
+    assert.equal(res.status, 200);
+
+    // Re-import with replaceGroups/replaceRules=true and default resetProfileFilters=false
+    res = await app.request('/api/rulesets/import-ini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+      body: JSON.stringify({
+        content: remapIni,
+        replaceGroups: true,
+        replaceRules: true,
+        syncNow: false,
+      }),
+    });
+    assert.equal(res.status, 201);
+
+    const rsAfterSecond = (
+      (await (await app.request('/api/rulesets', { headers: { Cookie: cookiePair } })).json()) as {
+        items: { id: string; url: string }[];
+      }
+    ).items;
+    const grpAfterSecond = (
+      (await (await app.request('/api/groups', { headers: { Cookie: cookiePair } })).json()) as {
+        items: { id: string; name: string }[];
+      }
+    ).items;
+    const keepRs2 = rsAfterSecond.find((r) => r.url === 'https://example.com/keep.yaml')!;
+    const manualGrp2 = grpAfterSecond.find((g) => g.name === '手动选择')!;
+    assert.notEqual(keepRs1.id, keepRs2.id);
+
+    const profsAfterSecond = (
+      (await (await app.request('/api/profiles', { headers: { Cookie: cookiePair } })).json()) as {
+        items: { id: string; ruleset_ids: string[]; group_ids: string[] }[];
+      }
+    ).items;
+    const liteAfter = profsAfterSecond.find((p) => p.id === liteProf.id)!;
+    assert.deepEqual(liteAfter.ruleset_ids, [keepRs2.id]);
+    assert.deepEqual(liteAfter.group_ids, [manualGrp2.id]);
   });
 });

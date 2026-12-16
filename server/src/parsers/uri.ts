@@ -604,8 +604,10 @@ export function proxyToUri(proxy: ProxyNode): string | null {
       }
       case 'vmess': {
         const wsOpts = (proxy['ws-opts'] as Record<string, unknown> | undefined) || {};
+        const grpcOpts = (proxy['grpc-opts'] as Record<string, unknown> | undefined) || {};
         const headers = (wsOpts.headers as Record<string, string> | undefined) || {};
-        const payload = {
+        const netType = String(proxy.network || 'tcp');
+        const payload: Record<string, string> = {
           v: '2',
           ps: proxy.name,
           add: proxy.server,
@@ -613,13 +615,22 @@ export function proxyToUri(proxy: ProxyNode): string | null {
           id: String(proxy.uuid || ''),
           aid: String(proxy.alterId ?? 0),
           scy: String(proxy.cipher || 'auto'),
-          net: String(proxy.network || 'tcp'),
+          net: netType,
           type: 'none',
           host: headers.Host || '',
-          path: String(wsOpts.path || ''),
+          path:
+            netType === 'grpc'
+              ? String(grpcOpts['grpc-service-name'] || '')
+              : String(wsOpts.path || ''),
           tls: proxy.tls ? 'tls' : '',
           sni: String(proxy.servername || ''),
         };
+        if (Array.isArray(proxy.alpn) && proxy.alpn.length > 0) {
+          payload.alpn = proxy.alpn.join(',');
+        }
+        if (proxy['client-fingerprint']) {
+          payload.fp = String(proxy['client-fingerprint']);
+        }
         return `vmess://${Buffer.from(JSON.stringify(payload)).toString('base64')}`;
       }
       case 'vless': {
@@ -678,6 +689,11 @@ export function proxyToUri(proxy: ProxyNode): string | null {
         if (proxy.sni) params.set('sni', String(proxy.sni));
         if (proxy.obfs) params.set('obfs', String(proxy.obfs));
         if (proxy['obfs-password']) params.set('obfs-password', String(proxy['obfs-password']));
+        if (proxy.up) params.set('upmbps', String(proxy.up));
+        if (proxy.down) params.set('downmbps', String(proxy.down));
+        if (Array.isArray(proxy.alpn) && proxy.alpn.length > 0) {
+          params.set('alpn', proxy.alpn.join(','));
+        }
         if (proxy['skip-cert-verify']) params.set('insecure', '1');
         if (proxy.ports) params.set('mport', String(proxy.ports));
         const qs = params.toString();
@@ -689,6 +705,13 @@ export function proxyToUri(proxy: ProxyNode): string | null {
         if (proxy['congestion-controller']) {
           params.set('congestion_control', String(proxy['congestion-controller']));
         }
+        if (proxy['udp-relay-mode']) {
+          params.set('udp_relay_mode', String(proxy['udp-relay-mode']));
+        }
+        if (proxy['reduce-rtt']) params.set('reduce_rtt', '1');
+        if (Array.isArray(proxy.alpn) && proxy.alpn.length > 0) {
+          params.set('alpn', proxy.alpn.join(','));
+        }
         if (proxy['skip-cert-verify']) params.set('allow_insecure', '1');
         const qs = params.toString();
         return `tuic://${encodeURIComponent(String(proxy.uuid || ''))}:${encodeURIComponent(String(proxy.password || ''))}@${host}:${proxy.port}${qs ? `?${qs}` : ''}#${tag}`;
@@ -696,6 +719,10 @@ export function proxyToUri(proxy: ProxyNode): string | null {
       case 'anytls': {
         const params = new URLSearchParams();
         if (proxy.sni) params.set('sni', String(proxy.sni));
+        if (proxy['client-fingerprint']) params.set('fp', String(proxy['client-fingerprint']));
+        if (Array.isArray(proxy.alpn) && proxy.alpn.length > 0) {
+          params.set('alpn', proxy.alpn.join(','));
+        }
         if (proxy['skip-cert-verify']) params.set('insecure', '1');
         const qs = params.toString();
         return `anytls://${encodeURIComponent(String(proxy.password || ''))}@${host}:${proxy.port}${qs ? `?${qs}` : ''}#${tag}`;

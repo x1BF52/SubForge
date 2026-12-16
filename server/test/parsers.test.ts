@@ -323,5 +323,31 @@ payload:
     );
     assert.ok(wgBadMtu);
     assert.equal(wgBadMtu.mtu, undefined);
+
+    // Round-trip Hysteria2 / TUIC / AnyTLS extended options (alpn, up/down, udp_relay_mode, fp)
+    const hy2Uri =
+      'hysteria2://pass@hy2.example:443/?sni=hy2.example&alpn=h3&upmbps=50&downmbps=200&insecure=1#HY2';
+    const hy2Node = parseProxyUri(hy2Uri);
+    assert.ok(hy2Node);
+    const hy2RoundTrip = parseProxyUri(proxyToUri(hy2Node)!);
+    assert.deepEqual(hy2RoundTrip?.alpn, ['h3']);
+    assert.equal(hy2RoundTrip?.up, '50');
+    assert.equal(hy2RoundTrip?.down, '200');
+
+    const tuicUri =
+      'tuic://11111111-1111-1111-1111-111111111111:secret@tuic.example:443/?sni=tuic.example&alpn=h3&udp_relay_mode=native&reduce_rtt=1#TUIC';
+    const tuicNode = parseProxyUri(tuicUri);
+    assert.ok(tuicNode);
+    const tuicRoundTrip = parseProxyUri(proxyToUri(tuicNode)!);
+    assert.deepEqual(tuicRoundTrip?.alpn, ['h3']);
+    assert.equal(tuicRoundTrip?.['udp-relay-mode'], 'native');
+    assert.equal(tuicRoundTrip?.['reduce-rtt'], true);
+
+    const anytlsUri = 'anytls://pass@any.example:443/?sni=any.example&fp=chrome&alpn=h2,http/1.1#Any';
+    const anyNode = parseProxyUri(anytlsUri);
+    assert.ok(anyNode);
+    const anyRoundTrip = parseProxyUri(proxyToUri(anyNode)!);
+    assert.equal(anyRoundTrip?.['client-fingerprint'], 'chrome');
+    assert.deepEqual(anyRoundTrip?.alpn, ['h2', 'http/1.1']);
   });
 });

@@ -50,6 +50,9 @@ const pipelineStats = ref({ totalEffectiveRules: 0, totalShadowedRules: 0 });
 const pipelineLoading = ref(false);
 const expandedShadowStage = ref<string | null>(null);
 const simQuery = ref('');
+const simNetwork = ref<'' | 'tcp' | 'udp'>('');
+const simPort = ref('');
+const simProcess = ref('');
 const simLoading = ref(false);
 const simResult = ref<RuleSimulationResult | null>(null);
 
@@ -57,7 +60,8 @@ const quickTestSamples = [
   'api.openai.com',
   'claude.ai',
   'github.com',
-  'youtube.com',
+  'udp://youtube.com:443',
+  'smtp.gmail.com:587',
   '192.168.1.1',
   '114.114.114.114',
 ];
@@ -157,6 +161,7 @@ const ruleTypes = [
   'DOMAIN-SUFFIX',
   'DOMAIN',
   'DOMAIN-KEYWORD',
+  'DOMAIN-WILDCARD',
   'DOMAIN-REGEX',
   'IP-CIDR',
   'IP-CIDR6',
@@ -239,14 +244,28 @@ watch(selectedProfileId, () => {
 });
 
 async function runSimulation(sample?: string) {
-  if (sample) simQuery.value = sample;
+  if (sample) {
+    simQuery.value = sample;
+    simNetwork.value = '';
+    simPort.value = '';
+    simProcess.value = '';
+  }
   const q = simQuery.value.trim();
   if (!q || !selectedProfileId.value) return;
   simLoading.value = true;
   try {
+    const portNum = simPort.value.trim() ? Number(simPort.value.trim()) : undefined;
     simResult.value = await api<RuleSimulationResult>(
       `/api/profiles/${selectedProfileId.value}/simulate-rule`,
-      { method: 'POST', body: { query: q } },
+      {
+        method: 'POST',
+        body: {
+          query: q,
+          network: simNetwork.value || undefined,
+          port: Number.isInteger(portNum) ? portNum : undefined,
+          process: simProcess.value.trim() || undefined,
+        },
+      },
     );
   } catch (err) {
     notify(err instanceof Error ? err.message : '模拟匹配失败', 'error');
@@ -699,17 +718,40 @@ onMounted(load);
           </div>
         </div>
 
-        <form class="flex flex-col sm:flex-row gap-2" @submit.prevent="runSimulation()">
-          <input
-            v-model="simQuery"
-            type="text"
-            class="input flex-1 font-mono text-xs"
-            placeholder="输入域名、网址、IP 或进程名，例如 api.openai.com"
-          />
-          <button type="submit" class="btn btn-primary btn-sm shrink-0 w-full sm:w-auto" :disabled="simLoading">
-            <Play class="h-3.5 w-3.5" />
-            {{ simLoading ? '匹配中...' : '模拟匹配' }}
-          </button>
+        <form class="space-y-2" @submit.prevent="runSimulation()">
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input
+              v-model="simQuery"
+              type="text"
+              class="input flex-1 font-mono text-xs"
+              placeholder="输入域名、URL、IP、host:port 或 udp://host:443，例如 api.openai.com"
+            />
+            <button type="submit" class="btn btn-primary btn-sm shrink-0 w-full sm:w-auto" :disabled="simLoading">
+              <Play class="h-3.5 w-3.5" />
+              {{ simLoading ? '匹配中...' : '模拟匹配' }}
+            </button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <select v-model="simNetwork" class="select text-xs">
+              <option value="">协议：自动（可由 udp:// 推断）</option>
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+            </select>
+            <input
+              v-model="simPort"
+              type="number"
+              min="1"
+              max="65535"
+              class="input font-mono text-xs"
+              placeholder="目标端口（可选，如 443 / 587）"
+            />
+            <input
+              v-model="simProcess"
+              type="text"
+              class="input font-mono text-xs"
+              placeholder="进程名（可选，如 SimplePlanes 2.exe）"
+            />
+          </div>
         </form>
 
         <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -734,6 +776,9 @@ onMounted(load);
             <CheckCircle2 class="h-4 w-4 text-emerald-600 shrink-0" />
             <span class="font-mono font-semibold text-slate-900">{{ simResult.query }}</span>
             <Badge tone="neutral">{{ simResult.queryType }}</Badge>
+            <Badge v-if="simResult.network" tone="blue">{{ simResult.network.toUpperCase() }}</Badge>
+            <Badge v-if="simResult.port" tone="blue">:{{ simResult.port }}</Badge>
+            <Badge v-if="simResult.process" tone="amber">{{ simResult.process }}</Badge>
             <span class="text-slate-600">命中</span>
             <Badge tone="green">{{ simResult.matchedStageName }}</Badge>
             <code class="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 border border-emerald-200 break-all">
@@ -752,8 +797,26 @@ onMounted(load);
               <ArrowRight v-if="i < simResult.routeChain.length - 1" class="h-3.5 w-3.5 text-slate-400" />
             </template>
           </div>
-          <div v-if="simResult.skippedDynamicCount > 0" class="text-[11px] text-amber-700 pt-0.5">
-            注：扫描过程中跳过了 {{ simResult.skippedDynamicCount }} 条需客户端本地上下文判定的规则（如 GEOIP / GEOSITE / 端口类规则）。
+          <div v-if="simResult.skippedDynamicCount > 0" class="text-[11px] text-amber-800 pt-1 space-y-1">
+            <div>
+              注：在此之前遇到 <strong>{{ simResult.skippedDynamicCount }}</strong> 条当前上下文无法静态判定的规则（三态 Unknown，客户端实际运行时可能提前命中）：
+            </div>
+            <div
+              v-if="simResult.uncertainRules && simResult.uncertainRules.length > 0"
+              class="flex flex-wrap gap-1.5"
+            >
+              <span
+                v-for="(u, i) in simResult.uncertainRules.slice(0, 6)"
+                :key="i"
+                class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] text-amber-900"
+                :title="`${u.stageName}: ${u.reason}`"
+              >
+                {{ u.rule }} ({{ u.reason }})
+              </span>
+              <span v-if="simResult.uncertainRules.length > 6" class="text-amber-600 self-center">
+                ...共 {{ simResult.skippedDynamicCount }} 条
+              </span>
+            </div>
           </div>
         </div>
       </div>

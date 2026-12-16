@@ -759,4 +759,83 @@ sniffer: null
     assert.ok(!composed.finalRules.some((r) => r.includes('1.1.1.0/24')));
     assert.ok(composed.finalRules.some((r) => r.includes('openai.com')));
   });
+
+  it('evaluates tri-state simulation for logical AND/OR/NOT, port, network, and DOMAIN-WILDCARD rules', () => {
+    const ctx = makeContext();
+    const now = Date.now();
+    ctx.customRules = [
+      {
+        id: 'cr_quic',
+        rule_type: 'AND',
+        payload: '((NETWORK,udp),(DST-PORT,443))',
+        target: 'REJECT',
+        no_resolve: false,
+        position: 'top',
+        comment: '禁用 QUIC',
+        enabled: true,
+        sort_order: 0,
+        flow_order: 100,
+        created_at: now,
+      },
+      {
+        id: 'cr_stun',
+        rule_type: 'DOMAIN-WILDCARD',
+        payload: 'stun.*.*',
+        target: 'DIRECT',
+        no_resolve: false,
+        position: 'top',
+        comment: 'STUN',
+        enabled: true,
+        sort_order: 1,
+        flow_order: 200,
+        created_at: now,
+      },
+      {
+        id: 'cr_mail',
+        rule_type: 'DST-PORT',
+        payload: '465/587/993',
+        target: 'DIRECT',
+        no_resolve: false,
+        position: 'top',
+        comment: '邮件端口',
+        enabled: true,
+        sort_order: 2,
+        flow_order: 300,
+        created_at: now,
+      },
+    ];
+    const prof = makeProfile();
+
+    // 1. udp://youtube.com:443 matches AND((NETWORK,udp),(DST-PORT,443)) -> REJECT
+    const quicSim = simulateRuleMatch(prof, 'udp://youtube.com:443', undefined, ctx);
+    assert.equal(quicSim.target, 'REJECT');
+    assert.equal(quicSim.network, 'udp');
+    assert.equal(quicSim.port, 443);
+
+    // 2. tcp://openai.com:443 definitively misses AND(udp,443) (not uncertain!) and hits openai ruleset
+    const tcpSim = simulateRuleMatch(prof, 'tcp://openai.com:443', undefined, ctx);
+    assert.equal(tcpSim.target, '🤖 AI 服务');
+    assert.equal(
+      (tcpSim.uncertainRules || []).some((u) => u.rule.includes('AND,')),
+      false,
+    );
+
+    // 3. Plain openai.com without network/port marks AND(udp,443) as uncertain while still hitting openai ruleset
+    const plainSim = simulateRuleMatch(prof, 'openai.com', undefined, ctx);
+    assert.equal(plainSim.target, '🤖 AI 服务');
+    assert.ok((plainSim.uncertainRules || []).some((u) => u.rule.includes('AND,')));
+
+    // 4. DOMAIN-WILDCARD stun.*.* matches 3-label stun.qq.com but not 4-label a.stun.qq.com
+    const stunHit = simulateRuleMatch(prof, 'stun.qq.com', { network: 'tcp', port: 3478 }, ctx);
+    assert.equal(stunHit.target, 'DIRECT');
+    assert.ok(stunHit.matchedRule.includes('DOMAIN-WILDCARD,stun.*.*'));
+
+    const stunMiss = simulateRuleMatch(prof, 'a.stun.qq.com', { network: 'tcp', port: 3478 }, ctx);
+    assert.notEqual(stunMiss.matchedRule, stunHit.matchedRule);
+
+    // 5. host:port extraction hits DST-PORT 465/587/993
+    const mailSim = simulateRuleMatch(prof, 'smtp.gmail.com:587', { network: 'tcp' }, ctx);
+    assert.equal(mailSim.target, 'DIRECT');
+    assert.equal(mailSim.port, 587);
+  });
 });

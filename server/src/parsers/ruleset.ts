@@ -5,6 +5,7 @@ export const KNOWN_RULE_TYPES = new Set([
   'DOMAIN',
   'DOMAIN-SUFFIX',
   'DOMAIN-KEYWORD',
+  'DOMAIN-WILDCARD',
   'DOMAIN-REGEX',
   'GEOSITE',
   'IP-CIDR',

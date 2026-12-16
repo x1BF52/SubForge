@@ -6,10 +6,12 @@ import {
   getDb,
   getRuleset,
   listCustomRules,
+  listProfiles,
   listRulesetMetadata,
 } from '../db/index.js';
 import { splitRuleFields, validateCustomRuleInput } from '../parsers/ruleset.js';
 import { parseSubconverterIni } from '../parsers/subconverterIni.js';
+import { NONE_SENTINEL } from '../services/composer.js';
 import { syncAllRulesets, syncRuleset } from '../services/sync.js';
 
 const VALID_FORMATS = new Set(['auto', 'classical', 'domain', 'ipcidr', 'list']);
@@ -205,6 +207,9 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
     replaceGroups?: boolean;
     replaceRules?: boolean;
     syncNow?: boolean;
+    dryRun?: boolean;
+    resetProfileFilters?: boolean;
+    updateFinalTarget?: boolean;
   };
   const content = String(body.content || '').trim();
   if (!content) return c.json({ error: '请粘贴或上传 .ini 模板内容' }, 400);
@@ -214,22 +219,86 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
     return c.json({ error: '未能从 .ini 内容中识别出任何策略组或规则' }, 400);
   }
 
+  const existingProfiles = listProfiles();
+  if (body.dryRun === true) {
+    return c.json({
+      preview: true,
+      importedGroups: parsed.groups.length,
+      importedCustomRules: parsed.flowItems.filter((i) => i.kind === 'custom_rule').length,
+      importedRulesets: parsed.flowItems.filter((i) => i.kind === 'ruleset').length,
+      finalTarget: parsed.finalTarget,
+      warnings: parsed.warnings,
+      groupNames: parsed.groups.map((g) => g.name),
+      rulesetNames: parsed.flowItems
+        .filter((i): i is Extract<typeof i, { kind: 'ruleset' }> => i.kind === 'ruleset')
+        .map((i) => i.name),
+      affectedProfiles: existingProfiles.map((p) => ({
+        id: p.id,
+        name: p.name,
+        slug: p.slug,
+        currentFinalTarget: p.final_target,
+        hasCustomGroupFilter: p.group_ids.length > 0,
+        hasCustomRulesetFilter: p.ruleset_ids.length > 0,
+        hasExcludedCustomRules: (p.excluded_custom_rule_ids || []).length > 0,
+      })),
+    });
+  }
+
   const replaceGroups = body.replaceGroups !== false;
   const replaceRules = body.replaceRules !== false;
+  const resetProfileFilters = body.resetProfileFilters === true;
+  const shouldUpdateFinalTarget =
+    body.updateFinalTarget !== undefined
+      ? Boolean(body.updateFinalTarget)
+      : existingProfiles.length <= 1;
   const now = Date.now();
   const db = getDb();
 
   const createdRulesetIds: string[] = [];
+  const remapWarnings: string[] = [];
 
-  db.exec('BEGIN TRANSACTION');
+  db.exec('BEGIN IMMEDIATE');
   try {
+    // Capture old IDs -> names/urls/signatures before replacement so multi-profile filters can be remapped safely
+    const oldGroupNameById = new Map<string, string>();
+    for (const row of db.prepare('SELECT id, name FROM proxy_groups').all() as {
+      id: string;
+      name: string;
+    }[]) {
+      oldGroupNameById.set(row.id, row.name);
+    }
+
+    const oldRulesetById = new Map<string, { name: string; url: string }>();
+    for (const row of db.prepare('SELECT id, name, url FROM rulesets').all() as {
+      id: string;
+      name: string;
+      url: string;
+    }[]) {
+      oldRulesetById.set(row.id, { name: row.name, url: row.url });
+    }
+
+    const oldCustomRuleSigById = new Map<string, string>();
+    for (const row of db
+      .prepare('SELECT id, rule_type, payload, target FROM custom_rules')
+      .all() as { id: string; rule_type: string; payload: string; target: string }[]) {
+      oldCustomRuleSigById.set(
+        row.id,
+        `${row.rule_type.toUpperCase()}|${row.payload.toLowerCase()}|${row.target}`,
+      );
+    }
+
+    const newGroupIdByName = new Map<string, string>();
     if (parsed.groups.length > 0) {
       if (replaceGroups) {
         db.exec('DELETE FROM proxy_groups');
       }
-      const existingNames = new Set(
-        (db.prepare('SELECT name FROM proxy_groups').all() as { name: string }[]).map((r) => r.name),
-      );
+      for (const row of db.prepare('SELECT id, name FROM proxy_groups').all() as {
+        id: string;
+        name: string;
+      }[]) {
+        newGroupIdByName.set(row.name, row.id);
+      }
+
       const maxG = db
         .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM proxy_groups')
         .get() as { m: number };
@@ -243,10 +312,11 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
       `);
 
       for (const g of parsed.groups) {
-        if (existingNames.has(g.name)) continue;
-        existingNames.add(g.name);
+        if (newGroupIdByName.has(g.name)) continue;
+        const gId = genId('grp');
+        newGroupIdByName.set(g.name, gId);
         insertGroup.run(
-          genId('grp'),
+          gId,
           g.name,
           g.type,
           g.filter_regex,
@@ -263,10 +333,31 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
       }
     }
 
+    const newRulesetIdByUrl = new Map<string, string>();
+    const newRulesetIdByName = new Map<string, string>();
+    const newCustomRuleIdBySig = new Map<string, string>();
+
     if (parsed.flowItems.length > 0) {
       if (replaceRules) {
         db.exec('DELETE FROM custom_rules');
         db.exec('DELETE FROM rulesets');
+      } else {
+        for (const row of db.prepare('SELECT id, name, url FROM rulesets').all() as {
+          id: string;
+          name: string;
+          url: string;
+        }[]) {
+          newRulesetIdByUrl.set(row.url, row.id);
+          newRulesetIdByName.set(row.name, row.id);
+        }
+        for (const row of db
+          .prepare('SELECT id, rule_type, payload, target FROM custom_rules')
+          .all() as { id: string; rule_type: string; payload: string; target: string }[]) {
+          newCustomRuleIdBySig.set(
+            `${row.rule_type.toUpperCase()}|${row.payload.toLowerCase()}|${row.target}`,
+            row.id,
+          );
+        }
       }
 
       const maxFlowCr = db
@@ -298,8 +389,9 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
       for (const item of parsed.flowItems) {
         const flowOrder = baseFlowOffset + item.flow_order;
         if (item.kind === 'custom_rule') {
+          const crId = genId('cr');
           insertCr.run(
-            genId('cr'),
+            crId,
             item.rule_type,
             item.payload,
             item.target,
@@ -309,6 +401,8 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
             flowOrder,
             now,
           );
+          const sig = `${item.rule_type.toUpperCase()}|${item.payload.toLowerCase()}|${item.target}`;
+          if (!newCustomRuleIdBySig.has(sig)) newCustomRuleIdBySig.set(sig, crId);
         } else {
           const rsId = genId('rs');
           insertRs.run(
@@ -324,20 +418,118 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
             now,
           );
           createdRulesetIds.push(rsId);
+          newRulesetIdByUrl.set(item.url, rsId);
+          if (!newRulesetIdByName.has(item.name)) newRulesetIdByName.set(item.name, rsId);
         }
       }
     }
 
-    // Update profiles' final_target & reset stale ruleset_ids/group_ids filters when replacing
-    if (parsed.finalTarget) {
-      if (replaceRules || replaceGroups) {
-        db.prepare(
-          "UPDATE profiles SET final_target = ?, ruleset_ids = '[]', group_ids = '[]', updated_at = ?",
-        ).run(parsed.finalTarget, now);
-      } else {
-        db.prepare('UPDATE profiles SET final_target = ?, updated_at = ?').run(
-          parsed.finalTarget,
+    // Safely update profiles: remap group_ids/ruleset_ids/excluded_custom_rule_ids instead of blindly wiping multi-profile filters
+    const updateProfileStmt = db.prepare(`
+      UPDATE profiles
+      SET final_target = ?, group_ids = ?, ruleset_ids = ?, excluded_custom_rule_ids = ?, updated_at = ?
+      WHERE id = ?
+    `);
+
+    for (const p of existingProfiles) {
+      let nextGroupIds = p.group_ids;
+      let nextRulesetIds = p.ruleset_ids;
+      let nextExcludedCrIds = p.excluded_custom_rule_ids || [];
+      let nextFinalTarget = p.final_target;
+      let changed = false;
+
+      if (replaceGroups && parsed.groups.length > 0) {
+        if (resetProfileFilters) {
+          if (p.group_ids.length > 0) {
+            nextGroupIds = [];
+            changed = true;
+          }
+        } else if (p.group_ids.length > 0 && !p.group_ids.includes(NONE_SENTINEL)) {
+          const remapped = Array.from(
+            new Set(
+              p.group_ids
+                .map((oldId) => {
+                  const oldName = oldGroupNameById.get(oldId);
+                  return oldName ? newGroupIdByName.get(oldName) : undefined;
+                })
+                .filter((id): id is string => Boolean(id)),
+            ),
+          );
+          if (remapped.length > 0) {
+            nextGroupIds = remapped;
+          } else {
+            nextGroupIds = [];
+            remapWarnings.push(
+              `方案「${p.name}」原筛选的策略组在导入模板中均不存在，已重置为全部启用策略组`,
+            );
+          }
+          changed = true;
+        }
+      }
+
+      if (replaceRules && parsed.flowItems.length > 0) {
+        if (resetProfileFilters) {
+          if (p.ruleset_ids.length > 0) {
+            nextRulesetIds = [];
+            changed = true;
+          }
+          if (nextExcludedCrIds.length > 0) {
+            nextExcludedCrIds = [];
+            changed = true;
+          }
+        } else {
+          if (p.ruleset_ids.length > 0 && !p.ruleset_ids.includes(NONE_SENTINEL)) {
+            const remapped = Array.from(
+              new Set(
+                p.ruleset_ids
+                  .map((oldId) => {
+                    const oldRs = oldRulesetById.get(oldId);
+                    if (!oldRs) return undefined;
+                    return newRulesetIdByUrl.get(oldRs.url) || newRulesetIdByName.get(oldRs.name);
+                  })
+                  .filter((id): id is string => Boolean(id)),
+              ),
+            );
+            if (remapped.length > 0) {
+              nextRulesetIds = remapped;
+            } else {
+              nextRulesetIds = [];
+              remapWarnings.push(
+                `方案「${p.name}」原筛选的规则集在导入模板中均不存在，已重置为全部启用规则集`,
+              );
+            }
+            changed = true;
+          }
+
+          if (nextExcludedCrIds.length > 0) {
+            nextExcludedCrIds = Array.from(
+              new Set(
+                nextExcludedCrIds
+                  .map((oldId) => {
+                    const sig = oldCustomRuleSigById.get(oldId);
+                    return sig ? newCustomRuleIdBySig.get(sig) : undefined;
+                  })
+                  .filter((id): id is string => Boolean(id)),
+              ),
+            );
+            changed = true;
+          }
+        }
+      }
+
+      if (parsed.finalTarget && shouldUpdateFinalTarget && p.final_target !== parsed.finalTarget) {
+        nextFinalTarget = parsed.finalTarget;
+        changed = true;
+      }
+
+      if (changed) {
+        updateProfileStmt.run(
+          nextFinalTarget,
+          JSON.stringify(nextGroupIds),
+          JSON.stringify(nextRulesetIds),
+          JSON.stringify(nextExcludedCrIds),
           now,
+          p.id,
         );
       }
     }
@@ -366,7 +558,7 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
       importedCustomRules: parsed.flowItems.filter((i) => i.kind === 'custom_rule').length,
       importedRulesets: createdRulesetIds.length,
       finalTarget: parsed.finalTarget,
-      warnings: parsed.warnings,
+      warnings: [...parsed.warnings, ...remapWarnings],
       sync: syncSummary,
     },
     201,

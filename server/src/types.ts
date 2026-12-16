@@ -247,14 +247,24 @@ export interface RuleSimulationStep {
   target?: string;
 }
 
+export interface UncertainRuleHint {
+  stageName: string;
+  rule: string;
+  reason: string;
+}
+
 export interface RuleSimulationResult {
   query: string;
   queryType: 'domain' | 'ipv4' | 'ipv6' | 'process';
+  port?: number;
+  network?: 'tcp' | 'udp';
+  process?: string;
   matched: boolean;
   matchedStageName: string;
   matchedRule: string;
   target: string;
   routeChain: string[];
   skippedDynamicCount: number;
+  uncertainRules?: UncertainRuleHint[];
   steps: RuleSimulationStep[];
 }

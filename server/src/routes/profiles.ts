@@ -452,11 +452,30 @@ profileRoutes.post('/:id/simulate-rule', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     query?: string;
     queryType?: string;
+    port?: number | string;
+    network?: string;
+    process?: string;
   };
   const query = String(body.query || '').trim();
   if (!query) return c.json({ error: '请输入要测试的域名、IP 或进程名' }, 400);
 
-  return c.json(simulateRuleMatch(profile, query, body.queryType));
+  const rawPort = body.port !== undefined && body.port !== '' ? Number(body.port) : undefined;
+  const port =
+    rawPort !== undefined && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+      ? rawPort
+      : undefined;
+  const rawNet = typeof body.network === 'string' ? body.network.trim().toLowerCase() : '';
+  const network = rawNet === 'tcp' || rawNet === 'udp' ? rawNet : undefined;
+  const processName = typeof body.process === 'string' && body.process.trim() ? body.process.trim() : undefined;
+
+  return c.json(
+    simulateRuleMatch(profile, query, {
+      queryType: body.queryType,
+      port,
+      network,
+      process: processName,
+    }),
+  );
 });
 
 profileRoutes.get('/:id/snapshots', (c) => {

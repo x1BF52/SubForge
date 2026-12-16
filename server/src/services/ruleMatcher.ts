@@ -4,6 +4,7 @@ import type {
   RulePipelineStage,
   RuleSimulationResult,
   RuleSimulationStep,
+  UncertainRuleHint,
 } from '../types.js';
 import {
   BUILTIN_TARGETS,
@@ -73,69 +74,234 @@ function matchCidr(ip: string, cidr: string, version: 4 | 6): boolean {
   return (targetVal >> shift) === (netVal >> shift);
 }
 
-const DYNAMIC_CONTEXT_RULE_TYPES = new Set([
-  'GEOIP',
-  'GEOSITE',
-  'IP-ASN',
-  'DST-PORT',
-  'SRC-PORT',
-  'IN-PORT',
-  'SRC-IP-CIDR',
-  'NETWORK',
-  'UID',
-  'DSCP',
-  'AND',
-  'OR',
-  'NOT',
-]);
+export interface RuleSimulationOptions {
+  queryType?: string;
+  port?: number;
+  network?: 'tcp' | 'udp';
+  process?: string;
+}
 
-function matchesRule(
+interface RuleEvalContext {
+  query: string;
+  queryType: 'domain' | 'ipv4' | 'ipv6' | 'process';
+  domain?: string;
+  ipv4?: string;
+  ipv6?: string;
+  port?: number;
+  network?: 'tcp' | 'udp';
+  process?: string;
+}
+
+type TriState = 'match' | 'miss' | 'unknown';
+
+interface EvalOutcome {
+  state: TriState;
+  reason?: string;
+}
+
+function matchDomainWildcard(domain: string, pattern: string): boolean {
+  const escaped = pattern
+    .toLowerCase()
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '[^.]*')
+    .replace(/\?/g, '[^.]');
+  try {
+    return new RegExp(`^${escaped}$`).test(domain.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function matchPortSpec(port: number, spec: string): boolean {
+  const segments = spec
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const seg of segments) {
+    const dash = seg.indexOf('-');
+    if (dash > 0) {
+      const start = Number(seg.slice(0, dash));
+      const end = Number(seg.slice(dash + 1));
+      if (Number.isInteger(start) && Number.isInteger(end) && port >= start && port <= end) {
+        return true;
+      }
+    } else {
+      const exact = Number(seg);
+      if (Number.isInteger(exact) && port === exact) return true;
+    }
+  }
+  return false;
+}
+
+function splitLogicChildren(payload: string): { ruleType: string; payload: string }[] | null {
+  const trimmed = payload.trim();
+  if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) return null;
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return null;
+
+  const rawParts: string[] = [];
+  let current = '';
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '(') {
+      depth++;
+      current += ch;
+    } else if (ch === ')') {
+      depth--;
+      if (depth < 0) return null;
+      current += ch;
+    } else if (ch === ',' && depth === 0) {
+      rawParts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (depth !== 0) return null;
+  if (current.trim()) rawParts.push(current.trim());
+
+  const children: { ruleType: string; payload: string }[] = [];
+  for (const part of rawParts) {
+    if (!part.startsWith('(') || !part.endsWith(')')) return null;
+    const expr = part.slice(1, -1).trim();
+    let d = 0;
+    let firstComma = -1;
+    for (let i = 0; i < expr.length; i++) {
+      if (expr[i] === '(') d++;
+      else if (expr[i] === ')') d--;
+      else if (expr[i] === ',' && d === 0) {
+        firstComma = i;
+        break;
+      }
+    }
+    if (firstComma <= 0) return null;
+    const childType = expr.slice(0, firstComma).trim().toUpperCase();
+    const childPayload = expr.slice(firstComma + 1).trim();
+    if (!childType || !childPayload) return null;
+    children.push({ ruleType: childType, payload: childPayload });
+  }
+  return children.length > 0 ? children : null;
+}
+
+function evaluateRule(
   ruleType: string,
   payload: string,
-  query: string,
-  queryType: 'domain' | 'ipv4' | 'ipv6' | 'process',
-): boolean {
+  ctx: RuleEvalContext,
+  depth = 0,
+): EvalOutcome {
   const t = ruleType.toUpperCase();
-  const qLower = query.toLowerCase();
   const pLower = payload.toLowerCase();
 
-  if (queryType === 'domain') {
-    if (t === 'DOMAIN') return qLower === pLower;
-    if (t === 'DOMAIN-SUFFIX') return qLower === pLower || qLower.endsWith(`.${pLower}`);
-    if (t === 'DOMAIN-KEYWORD') return qLower.includes(pLower);
-    if (t === 'DOMAIN-REGEX') {
-      try {
-        return new RegExp(payload, 'i').test(query);
-      } catch {
-        return false;
+  // Logical rules (Kleene 3-valued logic)
+  if (t === 'AND' || t === 'OR' || t === 'NOT') {
+    if (depth >= 8) return { state: 'unknown', reason: '逻辑规则嵌套过深' };
+    const children = splitLogicChildren(payload);
+    if (!children) return { state: 'unknown', reason: '逻辑规则表达式无法解析' };
+
+    if (t === 'NOT') {
+      const sub = evaluateRule(children[0].ruleType, children[0].payload, ctx, depth + 1);
+      if (sub.state === 'match') return { state: 'miss' };
+      if (sub.state === 'miss') return { state: 'match' };
+      return { state: 'unknown', reason: sub.reason || '逻辑规则上下文不足' };
+    }
+
+    if (t === 'AND') {
+      let unknownReason: string | undefined;
+      for (const child of children) {
+        const sub = evaluateRule(child.ruleType, child.payload, ctx, depth + 1);
+        if (sub.state === 'miss') return { state: 'miss' };
+        if (sub.state === 'unknown' && !unknownReason) {
+          unknownReason = sub.reason || `${child.ruleType} 上下文不足`;
+        }
+      }
+      return unknownReason ? { state: 'unknown', reason: unknownReason } : { state: 'match' };
+    }
+
+    // OR
+    let unknownReason: string | undefined;
+    for (const child of children) {
+      const sub = evaluateRule(child.ruleType, child.payload, ctx, depth + 1);
+      if (sub.state === 'match') return { state: 'match' };
+      if (sub.state === 'unknown' && !unknownReason) {
+        unknownReason = sub.reason || `${child.ruleType} 上下文不足`;
       }
     }
-    return false;
+    return unknownReason ? { state: 'unknown', reason: unknownReason } : { state: 'miss' };
   }
 
-  if (queryType === 'ipv4') {
-    if (t === 'IP-CIDR') return matchCidr(query, payload, 4);
-    return false;
-  }
-
-  if (queryType === 'ipv6') {
-    if (t === 'IP-CIDR6') return matchCidr(query, payload, 6);
-    return false;
-  }
-
-  if (queryType === 'process') {
-    if (t === 'PROCESS-NAME') return qLower === pLower;
-    if (t === 'PROCESS-NAME-REGEX') {
-      try {
-        return new RegExp(payload, 'i').test(query);
-      } catch {
-        return false;
-      }
+  // Domain rules
+  if (
+    t === 'DOMAIN' ||
+    t === 'DOMAIN-SUFFIX' ||
+    t === 'DOMAIN-KEYWORD' ||
+    t === 'DOMAIN-WILDCARD' ||
+    t === 'DOMAIN-REGEX'
+  ) {
+    if (!ctx.domain) return { state: 'miss' };
+    const qLower = ctx.domain.toLowerCase();
+    if (t === 'DOMAIN') return { state: qLower === pLower ? 'match' : 'miss' };
+    if (t === 'DOMAIN-SUFFIX') {
+      return { state: qLower === pLower || qLower.endsWith(`.${pLower}`) ? 'match' : 'miss' };
     }
-    return false;
+    if (t === 'DOMAIN-KEYWORD') return { state: qLower.includes(pLower) ? 'match' : 'miss' };
+    if (t === 'DOMAIN-WILDCARD') {
+      return { state: matchDomainWildcard(ctx.domain, payload) ? 'match' : 'miss' };
+    }
+    try {
+      return { state: new RegExp(payload, 'i').test(ctx.domain) ? 'match' : 'miss' };
+    } catch {
+      return { state: 'miss' };
+    }
   }
 
-  return false;
+  // IP CIDR rules
+  if (t === 'IP-CIDR') {
+    if (!ctx.ipv4) return { state: 'miss' };
+    return { state: matchCidr(ctx.ipv4, payload, 4) ? 'match' : 'miss' };
+  }
+  if (t === 'IP-CIDR6') {
+    if (!ctx.ipv6) return { state: 'miss' };
+    return { state: matchCidr(ctx.ipv6, payload, 6) ? 'match' : 'miss' };
+  }
+
+  // Port rules
+  if (t === 'DST-PORT' || t === 'SRC-PORT' || t === 'IN-PORT') {
+    if (ctx.port === undefined) return { state: 'unknown', reason: `未指定端口 (${t})` };
+    return { state: matchPortSpec(ctx.port, payload) ? 'match' : 'miss' };
+  }
+
+  // Network protocol rules
+  if (t === 'NETWORK') {
+    if (!ctx.network) return { state: 'unknown', reason: '未指定协议 (TCP/UDP)' };
+    return { state: ctx.network === pLower ? 'match' : 'miss' };
+  }
+
+  // Process rules
+  if (
+    t === 'PROCESS-NAME' ||
+    t === 'PROCESS-NAME-REGEX' ||
+    t === 'PROCESS-PATH' ||
+    t === 'PROCESS-PATH-REGEX'
+  ) {
+    if (!ctx.process) return { state: 'unknown', reason: '未指定进程名' };
+    const procLower = ctx.process.toLowerCase();
+    if (t === 'PROCESS-NAME' || t === 'PROCESS-PATH') {
+      return { state: procLower === pLower ? 'match' : 'miss' };
+    }
+    try {
+      return { state: new RegExp(payload, 'i').test(ctx.process) ? 'match' : 'miss' };
+    } catch {
+      return { state: 'miss' };
+    }
+  }
+
+  // GeoDB / runtime-only rules
+  if (t === 'GEOIP' || t === 'GEOSITE' || t === 'IP-ASN') {
+    return { state: 'unknown', reason: `需客户端本地 GeoDB (${t})` };
+  }
+
+  return { state: 'unknown', reason: `需运行时上下文 (${t})` };
 }
 
 interface StageRuleEntry {
@@ -424,21 +590,72 @@ function resolveRouteChain(
 export function simulateRuleMatch(
   profile: ProfileRecord,
   rawQuery: string,
-  explicitType?: string,
+  explicitTypeOrOptions?: string | RuleSimulationOptions,
   data: ComposeContextData = loadComposeContextData({ rulesetIds: profile.ruleset_ids }),
 ): RuleSimulationResult {
-  // Normalize URL input if user pastes https://api.openai.com/v1/...
+  const opts: RuleSimulationOptions =
+    typeof explicitTypeOrOptions === 'string'
+      ? { queryType: explicitTypeOrOptions }
+      : explicitTypeOrOptions || {};
+
+  // Normalize URL / scheme://host:port / [ipv6]:port / host:port input
   let query = rawQuery.trim();
-  if (/^https?:\/\//i.test(query)) {
+  let inferredPort = opts.port;
+  let inferredNetwork = opts.network;
+
+  const schemeMatch = query.match(/^(https?|udp|tcp):\/\//i);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (!inferredNetwork && (scheme === 'udp' || scheme === 'tcp')) {
+      inferredNetwork = scheme;
+    }
     try {
-      query = new URL(query).hostname;
+      const parsedUrl = new URL(query);
+      query = parsedUrl.hostname;
+      if (inferredPort === undefined) {
+        if (parsedUrl.port) {
+          const p = Number(parsedUrl.port);
+          if (Number.isInteger(p) && p >= 1 && p <= 65535) inferredPort = p;
+        } else if (scheme === 'https') {
+          inferredPort = 443;
+        } else if (scheme === 'http') {
+          inferredPort = 80;
+        }
+      }
     } catch {
       // keep raw
+    }
+  } else {
+    // Check [ipv6]:port or host:port (avoid splitting bare IPv6 with multiple colons)
+    const bracketPort = query.match(/^\[([^\]]+)\]:(\d{1,5})$/);
+    if (bracketPort) {
+      query = bracketPort[1];
+      const p = Number(bracketPort[2]);
+      if (inferredPort === undefined && p >= 1 && p <= 65535) inferredPort = p;
+    } else if (/^[^:\s]+:\d{1,5}$/.test(query)) {
+      const idx = query.lastIndexOf(':');
+      const hostPart = query.slice(0, idx);
+      const p = Number(query.slice(idx + 1));
+      if (p >= 1 && p <= 65535) {
+        query = hostPart;
+        if (inferredPort === undefined) inferredPort = p;
+      }
     }
   }
   query = query.replace(/^\[|\]$/g, '');
 
-  const queryType = detectQueryType(query, explicitType);
+  const queryType = detectQueryType(query, opts.queryType);
+  const evalCtx: RuleEvalContext = {
+    query,
+    queryType,
+    domain: queryType === 'domain' ? query : undefined,
+    ipv4: queryType === 'ipv4' ? query : undefined,
+    ipv6: queryType === 'ipv6' ? query : undefined,
+    port: inferredPort,
+    network: inferredNetwork,
+    process: opts.process || (queryType === 'process' ? query : undefined),
+  };
+
   const { stages, composed } = buildStages(profile, data);
   const steps: RuleSimulationStep[] = [];
 
@@ -447,6 +664,7 @@ export function simulateRuleMatch(
   let matchedRule = '';
   let target = '';
   let skippedDynamicCount = 0;
+  const uncertainRules: UncertainRuleHint[] = [];
 
   for (const stage of stages) {
     if (matched) {
@@ -482,13 +700,20 @@ export function simulateRuleMatch(
     let hit: StageRuleEntry | null = null;
     for (const r of stage.rules) {
       checked++;
-      if (DYNAMIC_CONTEXT_RULE_TYPES.has(r.ruleType)) {
-        skippedDynamicCount++;
-        continue;
-      }
-      if (matchesRule(r.ruleType, r.payload, query, queryType)) {
+      const res = evaluateRule(r.ruleType, r.payload, evalCtx);
+      if (res.state === 'match') {
         hit = r;
         break;
+      }
+      if (res.state === 'unknown') {
+        skippedDynamicCount++;
+        if (uncertainRules.length < 20) {
+          uncertainRules.push({
+            stageName: stage.name,
+            rule: r.formatted,
+            reason: res.reason || '需客户端运行时上下文',
+          });
+        }
       }
     }
 
@@ -520,12 +745,16 @@ export function simulateRuleMatch(
   return {
     query,
     queryType,
+    port: evalCtx.port,
+    network: evalCtx.network,
+    process: evalCtx.process,
     matched,
     matchedStageName,
     matchedRule,
     target,
     routeChain: target ? resolveRouteChain(target, composed) : [],
     skippedDynamicCount,
+    uncertainRules,
     steps,
   };
 }
