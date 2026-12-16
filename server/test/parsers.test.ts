@@ -200,7 +200,7 @@ DOMAIN-KEYWORD,claude
     assert.equal(parseProxyUri('wireguard://privKey@wg.example.com:51820#NoPub'), null);
 
     // SSRF target rejection
-    await assert.rejects(() => assertSafeFetchTarget('http://127.0.0.1:8787/api/profiles', false));
+    await assert.rejects(() => assertSafeFetchTarget('http://127.0.0.1:9487/api/profiles', false));
     await assert.rejects(() => assertSafeFetchTarget('http://169.254.169.254/latest/meta-data/', true));
     await assert.rejects(() => assertSafeFetchTarget('http://localhost/admin', false));
     await assert.rejects(() => assertSafeFetchTarget('http://[::1]:8080/', false));

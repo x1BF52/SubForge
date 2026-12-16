@@ -26,7 +26,7 @@ FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production
-ENV PORT=8787
+ENV PORT=9487
 ENV DATA_DIR=/app/data
 ENV WEB_DIST_DIR=/app/web/dist
 
@@ -39,7 +39,7 @@ RUN mkdir -p /app/data && chown node:node /app/data
 
 USER node
 
-EXPOSE 8787
+EXPOSE 9487
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD sh -c 'if [ -n "$TLS_CERT_FILE" ] && [ -n "$TLS_KEY_FILE" ]; then wget --no-check-certificate -qO- https://127.0.0.1:${PORT}/healthz; else wget -qO- http://127.0.0.1:${PORT}/healthz; fi' || exit 1

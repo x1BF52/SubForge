@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import yaml from 'js-yaml';
 import { DEFAULT_BASE_TEMPLATE_YAML } from '../src/db/defaults.js';
+import { computeNodeFingerprint } from '../src/db/fingerprint.js';
 import { composeProfile, type ComposeContextData } from '../src/services/composer.js';
 import { analyzeRulePipeline, simulateRuleMatch } from '../src/services/ruleMatcher.js';
 import type { ProfileRecord } from '../src/types.js';
@@ -837,5 +838,66 @@ sniffer: null
     const mailSim = simulateRuleMatch(prof, 'smtp.gmail.com:587', { network: 'tcp' }, ctx);
     assert.equal(mailSim.target, 'DIRECT');
     assert.equal(mailSim.port, 587);
+  });
+
+  it('falls back to unique node fingerprint when airport renames nodes, while refusing ambiguous duplicates', () => {
+    const ctx = makeContext();
+    const sub = ctx.subscriptions[0];
+    const hk2Orig = sub.cached_nodes.find((n) => n.name === 'HK 2')!;
+    const us10Orig = sub.cached_nodes.find((n) => n.name === 'US 10')!;
+
+    // Record historical fingerprints before airport renames its nodes
+    sub.node_fingerprints = {
+      [hk2Orig.name]: computeNodeFingerprint(sub.id, hk2Orig),
+      [us10Orig.name]: computeNodeFingerprint(sub.id, us10Orig),
+      'SG Ambiguous': computeNodeFingerprint(sub.id, {
+        name: 'SG Ambiguous',
+        type: 'trojan',
+        server: 'dup.example.com',
+        port: 443,
+        password: 'same',
+      }),
+    };
+
+    // Simulate airport renaming HK 2 & US 10, plus adding two ambiguous nodes sharing identical params
+    sub.cached_nodes = [
+      { ...hk2Orig, name: 'HK 2 | 2x' },
+      { ...us10Orig, name: 'US 10 | IPLC' },
+      { name: 'SG Dup A', type: 'trojan', server: 'dup.example.com', port: 443, password: 'same' },
+      { name: 'SG Dup B', type: 'trojan', server: 'dup.example.com', port: 443, password: 'same' },
+    ];
+
+    // Add a chain bound to the OLD airport node name 'US 10'
+    ctx.chains.push({
+      id: 'ch_us_rename',
+      name: '🔗 链式→改名美国',
+      enabled: true,
+      landing_key: `sub:${sub.id}:US 10`,
+      dialer_proxy: '🚀 节点选择',
+      override_json: {},
+      sort_order: 2,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+
+    const composed = composeProfile(
+      makeProfile({
+        excluded_keys: [`sub:${sub.id}:HK 2`, `sub:${sub.id}:SG Ambiguous`],
+        pinned_keys: [`sub:${sub.id}:US 10`],
+        node_order: [`sub:${sub.id}:US 10`, 'custom:node_us'],
+      }),
+      ctx,
+    );
+
+    const activeNames = composed.activeNodes.map((n) => n.proxy.name);
+    // 1. Renamed HK 2 still excluded via unique fingerprint fallback
+    assert.ok(!activeNames.some((n) => n.includes('HK 2 | 2x')));
+    // 2. Renamed US 10 still pinned to index 0
+    assert.equal(activeNames[0], '[A] US 10 | IPLC');
+    // 3. Chain bound to old US 10 name still resolves the renamed landing node
+    assert.ok(activeNames.includes('🔗 链式→改名美国'));
+    // 4. Ambiguous duplicate fingerprint nodes are NOT blindly excluded
+    assert.ok(activeNames.includes('[A] SG Dup A'));
+    assert.ok(activeNames.includes('[A] SG Dup B'));
   });
 });

@@ -24,6 +24,7 @@ import {
   DEFAULT_PROXY_GROUPS,
   DEFAULT_RULESETS,
 } from './defaults.js';
+import { mergeNodeFingerprints } from './fingerprint.js';
 
 let dbInstance: DatabaseSync | null = null;
 let currentDbPath = '';
@@ -235,7 +236,7 @@ export function initDatabase(dbPath?: string): DatabaseSync {
 
     CREATE TABLE IF NOT EXISTS profile_tokens (
       id TEXT PRIMARY KEY,
-      profile_id TEXT NOT NULL,
+      profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       token TEXT NOT NULL UNIQUE,
       enabled INTEGER NOT NULL DEFAULT 1,
@@ -270,7 +271,7 @@ export function initDatabase(dbPath?: string): DatabaseSync {
 
     CREATE TABLE IF NOT EXISTS profile_snapshots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      profile_id TEXT NOT NULL,
+      profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
       content_hash TEXT NOT NULL,
       node_count INTEGER NOT NULL DEFAULT 0,
       group_count INTEGER NOT NULL DEFAULT 0,
@@ -373,6 +374,23 @@ function runSchemaMigrations(db: DatabaseSync): void {
     'auto_exclude_expired',
     'auto_exclude_expired INTEGER NOT NULL DEFAULT 1',
   );
+  ensureColumn('subscriptions', 'node_fingerprints', "node_fingerprints TEXT NOT NULL DEFAULT '{}'");
+
+  // Backfill node_fingerprints for existing subscriptions with cached_nodes so rename-fallback works immediately
+  const subsToBackfill = db
+    .prepare(
+      "SELECT id, cached_nodes, node_fingerprints FROM subscriptions WHERE cached_nodes != '[]' AND (node_fingerprints IS NULL OR node_fingerprints = '' OR node_fingerprints = '{}')",
+    )
+    .all() as { id: string; cached_nodes: string; node_fingerprints: string }[];
+  if (subsToBackfill.length > 0) {
+    const updateFp = db.prepare('UPDATE subscriptions SET node_fingerprints = ? WHERE id = ?');
+    for (const row of subsToBackfill) {
+      const nodes = safeJsonParse<ProxyNode[]>(row.cached_nodes, []);
+      if (nodes.length > 0) {
+        updateFp.run(JSON.stringify(mergeNodeFingerprints({}, row.id, nodes)), row.id);
+      }
+    }
+  }
 
   // Profiles: output tweak controls (emoji toggle, global no-resolve / udp / dedupe)
   ensureColumn('profiles', 'strip_group_emoji', 'strip_group_emoji INTEGER NOT NULL DEFAULT 0');
@@ -389,6 +407,7 @@ function runSchemaMigrations(db: DatabaseSync): void {
     'excluded_custom_rule_ids',
     "excluded_custom_rule_ids TEXT NOT NULL DEFAULT '[]'",
   );
+  ensureColumn('profiles', 'pinned_snapshot_id', 'pinned_snapshot_id INTEGER');
 
   // Custom rules: top (before rulesets) vs bottom (after rulesets, before MATCH)
   ensureColumn('custom_rules', 'position', "position TEXT NOT NULL DEFAULT 'top'");
@@ -525,6 +544,7 @@ function mapSubscription(row: Record<string, unknown>): SubscriptionRecord {
     auto_exclude_expired:
       row.auto_exclude_expired === undefined ? true : Boolean(row.auto_exclude_expired),
     cached_nodes: safeJsonParse<ProxyNode[]>(row.cached_nodes, []),
+    node_fingerprints: safeJsonParse<Record<string, string>>(row.node_fingerprints, {}),
     raw_node_count: Number(row.raw_node_count || 0),
     userinfo: safeJsonParse<SubscriptionUserinfo>(row.userinfo, {}),
     last_sync_at: row.last_sync_at ? Number(row.last_sync_at) : null,
@@ -817,6 +837,7 @@ function mapProfile(row: Record<string, unknown>): ProfileRecord {
     force_no_resolve: Boolean(row.force_no_resolve),
     force_udp: (row.force_udp as ProfileRecord['force_udp']) || 'inherit',
     dedupe_nodes: Boolean(row.dedupe_nodes),
+    pinned_snapshot_id: row.pinned_snapshot_id ? Number(row.pinned_snapshot_id) : null,
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
   };
@@ -1022,13 +1043,17 @@ export function saveProfileSnapshot(input: {
     Date.now(),
   );
 
-  // Retain at most 3 snapshots per profile to keep SQLite compact on low-RAM VPS
+  // Retain at most 3 latest snapshots per profile (+ any currently pinned rollback snapshot)
   db.prepare(`
     DELETE FROM profile_snapshots
-    WHERE profile_id = ? AND id NOT IN (
-      SELECT id FROM profile_snapshots WHERE profile_id = ? ORDER BY id DESC LIMIT 3
-    )
-  `).run(input.profile_id, input.profile_id);
+    WHERE profile_id = ?
+      AND id NOT IN (
+        SELECT id FROM profile_snapshots WHERE profile_id = ? ORDER BY id DESC LIMIT 3
+      )
+      AND id NOT IN (
+        SELECT pinned_snapshot_id FROM profiles WHERE id = ? AND pinned_snapshot_id IS NOT NULL
+      )
+  `).run(input.profile_id, input.profile_id, input.profile_id);
 }
 
 export function listProfileSnapshots(profileId: string): ProfileSnapshotRecord[] {
@@ -1039,7 +1064,7 @@ export function listProfileSnapshots(profileId: string): ProfileSnapshotRecord[]
       FROM profile_snapshots
       WHERE profile_id = ?
       ORDER BY id DESC
-      LIMIT 3
+      LIMIT 4
     `)
     .all(profileId) as Record<string, unknown>[];
   return rows.map((r) => mapSnapshot(r, false));

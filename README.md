@@ -119,7 +119,7 @@ docker compose up -d
 docker compose logs subforge | grep -i "Setup Token"
 ```
 
-访问 `http://<你的服务器IP>:8787`，填入 `Setup Token` 设置管理员密码即可开始使用。
+访问 `http://<你的服务器IP>:9487`，填入 `Setup Token` 设置管理员密码即可开始使用。
 
 ### 方式 B：本地构建（支持国内加速源）
 
@@ -146,7 +146,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
   ```
   在 `.env` 设置 `TLS_CERT_FILE=/app/certs/fullchain.pem` 与 `TLS_KEY_FILE=/app/certs/privkey.pem`，取消 `docker-compose.yml` 中 `./certs:/app/certs:ro` 挂载注释并重启容器即可。
 - **Nginx / Caddy / Cloudflare Tunnel 反代**：
-  - 建议 `docker-compose.yml` 仅绑定 `127.0.0.1:8787:8787`；
+  - 建议 `docker-compose.yml` 仅绑定 `127.0.0.1:9487:9487`；
   - 在 `.env` 中设置 `TRUST_PROXY=true` 与 `COOKIE_SECURE=true`。
 - **Cloudflare Access 零信任认证**：
   - 在 `.env` 中设置 `DISABLE_AUTH=true` 关闭内置登录，后台交由 Cloudflare Access 保护，`/sub/*` 路径配置 Bypass 供客户端凭独立 Token 拉取。
@@ -175,7 +175,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PORT` | `8787` | 服务监听端口 |
+| `PORT` | `9487` | 服务监听端口 |
 | `DATA_DIR` | `./data` | SQLite 数据目录（Docker 内默认 `/app/data`） |
 | `ADMIN_PASSWORD` | 空 | 管理员初始密码；留空时启动打印一次性 `Setup Token` 供网页初始化 |
 | `SETUP_TOKEN` | 随机生成 | 可选，手动指定首次初始化口令（初始化完成后自动失效，建议清空） |

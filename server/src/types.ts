@@ -36,6 +36,7 @@ export interface SubscriptionRecord {
   auto_group_name: string;
   auto_exclude_expired: boolean;
   cached_nodes: ProxyNode[];
+  node_fingerprints?: Record<string, string>;
   raw_node_count: number;
   userinfo: SubscriptionUserinfo;
   last_sync_at: number | null;
@@ -159,6 +160,7 @@ export interface ProfileRecord {
   force_no_resolve: boolean;
   force_udp: 'inherit' | 'true' | 'false';
   dedupe_nodes: boolean;
+  pinned_snapshot_id?: number | null;
   created_at: number;
   updated_at: number;
 }

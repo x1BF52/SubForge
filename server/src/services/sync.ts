@@ -8,6 +8,7 @@ import {
   listRulesetIds,
   listSubscriptionIds,
 } from '../db/index.js';
+import { mergeNodeFingerprints } from '../db/fingerprint.js';
 import { parseRulesetContent } from '../parsers/ruleset.js';
 import { parseSubscriptionContent, parseUserinfoHeader } from '../parsers/subscription.js';
 import type { RulesetRecord, SubscriptionRecord } from '../types.js';
@@ -108,15 +109,18 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
     const prevNodesJson = JSON.stringify(sub.cached_nodes);
     const nextUserinfoJson = JSON.stringify(mergedUserinfo);
     const prevUserinfoJson = JSON.stringify(sub.userinfo);
+    const nextFingerprintsJson = JSON.stringify(
+      mergeNodeFingerprints(latest.node_fingerprints, id, nodes),
+    );
     const contentChanged = nextNodesJson !== prevNodesJson || nextUserinfoJson !== prevUserinfoJson;
 
     getDb()
       .prepare(`
         UPDATE subscriptions
-        SET cached_nodes = ?, raw_node_count = ?, userinfo = ?, last_sync_at = ?, last_status = 'ok', last_error = '', updated_at = ?
+        SET cached_nodes = ?, node_fingerprints = ?, raw_node_count = ?, userinfo = ?, last_sync_at = ?, last_status = 'ok', last_error = '', updated_at = ?
         WHERE id = ?
       `)
-      .run(nextNodesJson, nodes.length, nextUserinfoJson, now, now, id);
+      .run(nextNodesJson, nextFingerprintsJson, nodes.length, nextUserinfoJson, now, now, id);
 
     clearSyncBackoff(`sub:${id}`);
     if (contentChanged) {

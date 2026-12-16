@@ -329,10 +329,21 @@ profileRoutes.put('/:id', async (c) => {
 
 profileRoutes.delete('/:id', (c) => {
   const id = c.req.param('id');
-  const res = getDb().prepare('DELETE FROM profiles WHERE id = ?').run(id);
-  if (res.changes === 0) return c.json({ error: '方案不存在' }, 404);
-  deleteProfileTokensByProfile(id);
-  deleteProfileSnapshots(id);
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db.prepare('DELETE FROM profiles WHERE id = ?').run(id);
+    if (res.changes === 0) {
+      db.exec('ROLLBACK');
+      return c.json({ error: '方案不存在' }, 404);
+    }
+    deleteProfileTokensByProfile(id);
+    deleteProfileSnapshots(id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });
 
@@ -498,7 +509,34 @@ profileRoutes.get('/:id/snapshots', (c) => {
       diff,
     };
   });
-  return c.json({ items });
+  return c.json({
+    items,
+    pinned_snapshot_id: profile.pinned_snapshot_id ?? null,
+  });
+});
+
+profileRoutes.post('/:id/snapshots/:snapId/pin', (c) => {
+  const id = c.req.param('id');
+  const snapId = Number(c.req.param('snapId'));
+  const profile = getProfile(id);
+  if (!profile || !Number.isInteger(snapId)) return c.json({ error: '快照不存在' }, 404);
+
+  const snap = getProfileSnapshotById(id, snapId);
+  if (!snap?.yaml_gzip) return c.json({ error: '快照不存在' }, 404);
+
+  getDb()
+    .prepare('UPDATE profiles SET pinned_snapshot_id = ?, updated_at = ? WHERE id = ?')
+    .run(snapId, Date.now(), id);
+  return c.json({ ok: true, pinned_snapshot_id: snapId });
+});
+
+profileRoutes.delete('/:id/snapshots/pin', (c) => {
+  const id = c.req.param('id');
+  if (!getProfile(id)) return c.json({ error: '方案不存在' }, 404);
+  getDb()
+    .prepare('UPDATE profiles SET pinned_snapshot_id = NULL, updated_at = ? WHERE id = ?')
+    .run(Date.now(), id);
+  return c.json({ ok: true, pinned_snapshot_id: null });
 });
 
 profileRoutes.get('/:id/snapshots/:snapId/yaml', (c) => {

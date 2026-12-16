@@ -573,5 +573,37 @@ custom_proxy_group=全球直连\`select\`[]DIRECT
     const liteAfter = profsAfterSecond.find((p) => p.id === liteProf.id)!;
     assert.deepEqual(liteAfter.ruleset_ids, [keepRs2.id]);
     assert.deepEqual(liteAfter.group_ids, [manualGrp2.id]);
+
+    // 21. Snapshot rollback pin / unpin serves exact pinned YAML until unpinned
+    res = await app.request(`/api/profiles/${main.id}/snapshots`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+    const snapBeforePin = (await res.json()) as {
+      items: { id: number }[];
+      pinned_snapshot_id: number | null;
+    };
+    assert.ok(snapBeforePin.items.length >= 1);
+    const targetSnapId = snapBeforePin.items[0].id;
+
+    res = await app.request(`/api/profiles/${main.id}/snapshots/${targetSnapId}/pin`, {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+
+    res = await app.request(`/sub?token=${main.token}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-subforge-pinned-snapshot'), String(targetSnapId));
+
+    res = await app.request(`/api/profiles/${main.id}/snapshots/pin`, {
+      method: 'DELETE',
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(res.status, 200);
+
+    res = await app.request(`/sub?token=${main.token}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-subforge-pinned-snapshot'), null);
   });
 });

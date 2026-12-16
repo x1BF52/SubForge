@@ -7,10 +7,10 @@ services:
     restart: unless-stopped
     init: true
     ports:
-      # 若部署在 Nginx / Caddy / Cloudflare Tunnel 之后，建议改为 "127.0.0.1:${PORT:-8787}:8787"
-      - "${PORT:-8787}:8787"
+      # 若部署在 Nginx / Caddy / Cloudflare Tunnel 之后，建议改为 "127.0.0.1:${PORT:-9487}:9487"
+      - "${PORT:-9487}:9487"
     environment:
-      - PORT=8787
+      - PORT=9487
       - DATA_DIR=/app/data
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - SETUP_TOKEN=${SETUP_TOKEN:-}

@@ -10,7 +10,7 @@ function parseBool(val: string | undefined, defaultVal = false): boolean {
 }
 
 export const config = {
-  port: Number(process.env.PORT || 8787),
+  port: Number(process.env.PORT || 9487),
   host: process.env.HOST || '0.0.0.0',
   dataDir: path.resolve(process.env.DATA_DIR || path.join(projectRoot, 'data')),
   webDistDir: path.resolve(process.env.WEB_DIST_DIR || path.join(projectRoot, 'web', 'dist')),

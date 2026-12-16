@@ -228,6 +228,9 @@ function serveProfile(
   if (cached.usedFallback) {
     headers['X-SubForge-Fallback'] = 'last-known-good';
   }
+  if (cached.pinnedSnapshotId) {
+    headers['X-SubForge-Pinned-Snapshot'] = String(cached.pinnedSnapshotId);
+  }
 
   const acceptEncoding = c.req.header('accept-encoding') || '';
   let payload: Uint8Array;
@@ -238,11 +241,13 @@ function serveProfile(
     payload = decodeCachedPayload(cachedPayload);
   }
 
-  const statusNote = cached.usedFallback
-    ? `Fallback: Last Known Good (${cached.fallbackReason || 'compose error'})`
-    : cached.issueCount > 0
-      ? `${cached.issueCount} warnings`
-      : 'OK';
+  const statusNote = cached.pinnedSnapshotId
+    ? `Pinned Snapshot #${cached.pinnedSnapshotId}`
+    : cached.usedFallback
+      ? `Fallback: Last Known Good (${cached.fallbackReason || 'compose error'})`
+      : cached.issueCount > 0
+        ? `${cached.issueCount} warnings`
+        : 'OK';
 
   insertAuditLog({
     profile_id: profile.id,

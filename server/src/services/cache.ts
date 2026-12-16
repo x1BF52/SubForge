@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 import yaml from 'js-yaml';
 import {
   getLatestProfileSnapshot,
+  getProfileSnapshotById,
   saveProfileSnapshot,
   type ProfileSnapshotSummary,
 } from '../db/index.js';
@@ -27,6 +28,7 @@ export interface CachedDeliveryEntry {
   payload: CachedPayload;
   usedFallback?: boolean;
   fallbackReason?: string;
+  pinnedSnapshotId?: number;
 }
 
 export interface SnapshotDiff {
@@ -202,6 +204,30 @@ export function getOrBuildDeliveryCache(
   }
 
   const startVersion = configVersion;
+
+  // Manual rollback pin: serve the explicitly pinned Mihomo snapshot directly without re-composing
+  if (format === 'mihomo' && profile.pinned_snapshot_id) {
+    const pinned = getProfileSnapshotById(profile.id, profile.pinned_snapshot_id);
+    if (pinned?.yaml_gzip) {
+      const pinnedEntry: CachedDeliveryEntry = {
+        version: startVersion,
+        expiresAt: null,
+        nodeCount: pinned.node_count,
+        ruleCount: pinned.rule_count,
+        issueCount: 0,
+        userinfoHeader: pinned.userinfo_header,
+        payload: {
+          etag: `"${pinned.content_hash}"`,
+          gzip: pinned.yaml_gzip,
+          raw: null,
+        },
+        pinnedSnapshotId: pinned.id,
+      };
+      storeEntry(cacheKey, startVersion, pinnedEntry);
+      return pinnedEntry;
+    }
+  }
+
   const t0 = performance.now();
   const composed = builder();
   lastComposeMs = performance.now() - t0;

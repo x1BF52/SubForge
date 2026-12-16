@@ -1,5 +1,6 @@
 import yaml from 'js-yaml';
 import { DEFAULT_BASE_TEMPLATE_YAML } from '../db/defaults.js';
+import { computeNodeFingerprint } from '../db/fingerprint.js';
 import {
   getSetting,
   listChainProxies,
@@ -366,8 +367,6 @@ export function composeProfile(
 
   const landingLookup = new Map<string, ProxyNode>();
   const collected: ResolvedNode[] = [];
-  const pinnedSet = new Set(profile.pinned_keys);
-  const excludedSet = new Set(profile.excluded_keys);
 
   // 2. Collect custom nodes
   for (const cn of data.customNodes) {
@@ -389,15 +388,19 @@ export function composeProfile(
         sourceName: '自建节点',
         originalName: cn.name,
         proxy,
-        pinned: pinnedSet.has(stableKey),
-        excluded: excludedSet.has(stableKey),
+        pinned: false,
+        excluded: false,
         isChain: Boolean(cn.dialer_proxy),
       });
     }
   }
 
-  // 3. Collect airport subscription nodes
+  // 3. Collect airport subscription nodes + build fingerprint index for rename fallback
+  const fpToCurrentKeys = new Map<string, string[]>();
+  const subHistoryMap = new Map<string, Record<string, string>>();
+
   for (const sub of activeSubs) {
+    subHistoryMap.set(sub.id, sub.node_fingerprints || {});
     const processed = processSubscriptionNodes(sub);
     issues.push(...processed.issues);
     const seenSubKeys = new Map<string, number>();
@@ -408,6 +411,11 @@ export function composeProfile(
       seenSubKeys.set(baseKey, dupIdx + 1);
       const stableKey = dupIdx === 0 ? baseKey : `${baseKey}#${dupIdx + 1}`;
 
+      const fpKey = `${sub.id}:${computeNodeFingerprint(sub.id, item.proxy)}`;
+      const bucket = fpToCurrentKeys.get(fpKey) || [];
+      bucket.push(stableKey);
+      fpToCurrentKeys.set(fpKey, bucket);
+
       landingLookup.set(stableKey, item.proxy);
       collected.push({
         stableKey,
@@ -415,18 +423,51 @@ export function composeProfile(
         sourceName: sub.name,
         originalName: item.originalName,
         proxy: item.proxy,
-        pinned: pinnedSet.has(stableKey),
-        excluded: excludedSet.has(stableKey),
+        pinned: false,
+        excluded: false,
         isChain: false,
       });
     }
   }
 
-  // 4. Generate cloned chain proxy nodes (dialer-proxy)
+  // Two-step key resolver: exact stableKey first, then unique unclaimed fingerprint fallback for renamed airport nodes
+  const currentLandingKeys = new Set<string>(landingLookup.keys());
+  const buildFingerprintAliasMap = (keys: string[]): Map<string, string> => {
+    const resolved = new Map<string, string>();
+    const claimed = new Set<string>();
+    for (const k of keys) {
+      if (currentLandingKeys.has(k)) {
+        resolved.set(k, k);
+        claimed.add(k);
+      }
+    }
+    for (const k of keys) {
+      if (resolved.has(k) || !k.startsWith('sub:')) continue;
+      const secondColon = k.indexOf(':', 4);
+      if (secondColon <= 4) continue;
+      const subId = k.slice(4, secondColon);
+      const rawOldName = k.slice(secondColon + 1).replace(/#\d+$/, '');
+      const oldFp = subHistoryMap.get(subId)?.[rawOldName];
+      if (!oldFp) continue;
+      const candidates = (fpToCurrentKeys.get(`${subId}:${oldFp}`) || []).filter(
+        (cand) => !claimed.has(cand),
+      );
+      if (candidates.length === 1) {
+        resolved.set(k, candidates[0]);
+        claimed.add(candidates[0]);
+      }
+    }
+    return resolved;
+  };
+
+  // 4. Generate cloned chain proxy nodes (dialer-proxy) with rename-resilient landing resolution
   if (profile.include_chains) {
-    for (const chain of data.chains) {
-      if (!chain.enabled) continue;
-      const baseProxy = landingLookup.get(chain.landing_key);
+    const enabledChains = data.chains.filter((ch) => ch.enabled);
+    const chainLandingAliases = buildFingerprintAliasMap(enabledChains.map((ch) => ch.landing_key));
+
+    for (const chain of enabledChains) {
+      const resolvedLandingKey = chainLandingAliases.get(chain.landing_key) || chain.landing_key;
+      const baseProxy = landingLookup.get(resolvedLandingKey);
       if (!baseProxy) {
         issues.push({
           level: 'warning',
@@ -435,7 +476,7 @@ export function composeProfile(
         continue;
       }
 
-      if (!profile.include_custom_nodes && chain.landing_key.startsWith('custom:')) {
+      if (!profile.include_custom_nodes && resolvedLandingKey.startsWith('custom:')) {
         issues.push({
           level: 'warning',
           message: `提示：当前方案已隐藏普通自建节点，但链式代理「${chain.name}」仍包含自建落地节点连接参数`,
@@ -450,17 +491,28 @@ export function composeProfile(
         'dialer-proxy': chain.dialer_proxy,
       };
       landingLookup.set(stableKey, cloned);
+      currentLandingKeys.add(stableKey);
       collected.push({
         stableKey,
         sourceId: 'chains',
         sourceName: '链式代理',
         originalName: chain.name,
         proxy: cloned,
-        pinned: pinnedSet.has(stableKey),
-        excluded: excludedSet.has(stableKey),
+        pinned: false,
+        excluded: false,
         isChain: true,
       });
     }
+  }
+
+  // Resolve pinned / excluded / manual order keys with fingerprint fallback
+  const pinnedAlias = buildFingerprintAliasMap(profile.pinned_keys);
+  const excludedAlias = buildFingerprintAliasMap(profile.excluded_keys);
+  const effectivePinnedSet = new Set(profile.pinned_keys.map((k) => pinnedAlias.get(k) || k));
+  const effectiveExcludedSet = new Set(profile.excluded_keys.map((k) => excludedAlias.get(k) || k));
+  for (const node of collected) {
+    node.pinned = effectivePinnedSet.has(node.stableKey);
+    node.excluded = effectiveExcludedSet.has(node.stableKey);
   }
 
   // 5. Three-tier stable sorting
@@ -473,8 +525,12 @@ export function composeProfile(
 
   let ordered: ResolvedNode[];
   if (profile.node_order.length > 0) {
+    const orderAlias = buildFingerprintAliasMap(profile.node_order);
     const manualRank = new Map<string, number>();
-    profile.node_order.forEach((k, idx) => manualRank.set(k, idx));
+    profile.node_order.forEach((k, idx) => {
+      const targetKey = orderAlias.get(k) || k;
+      if (!manualRank.has(targetKey)) manualRank.set(targetKey, idx);
+    });
     const known: ResolvedNode[] = [];
     const newcomersBySource = new Map<string, ResolvedNode[]>();
     for (const n of tier12Sorted) {
@@ -513,7 +569,7 @@ export function composeProfile(
     ordered = tier12Sorted;
   }
 
-  if (pinnedSet.size > 0) {
+  if (effectivePinnedSet.size > 0) {
     const pinned = ordered.filter((n) => n.pinned);
     const rest = ordered.filter((n) => !n.pinned);
     ordered = [...pinned, ...rest];

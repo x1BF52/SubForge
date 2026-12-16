@@ -34,6 +34,9 @@ import type {
 
 const QrModal = defineAsyncComponent(() => import('../components/QrModal.vue'));
 const NodeOrderModal = defineAsyncComponent(() => import('../components/NodeOrderModal.vue'));
+const ProfileSnapshotsModal = defineAsyncComponent(
+  () => import('../components/ProfileSnapshotsModal.vue'),
+);
 
 const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => void>('notify')!;
 
@@ -47,31 +50,9 @@ const customRules = ref<CustomRuleItem[]>([]);
 
 const NONE_SENTINEL = '__none__';
 
-interface SnapshotDiff {
-  addedNodes: string[];
-  removedNodes: string[];
-  addedGroups: string[];
-  removedGroups: string[];
-  ruleDelta: number;
-  templateChanges: string[];
-}
-
-interface ProfileSnapshotItem {
-  id: number;
-  content_hash: string;
-  node_count: number;
-  group_count: number;
-  rule_count: number;
-  byte_length: number;
-  created_at: number;
-  diff: SnapshotDiff | null;
-}
-
 const snapModalOpen = ref(false);
-const snapTitle = ref('');
+const snapProfileName = ref('');
 const snapProfileId = ref('');
-const snapLoading = ref(false);
-const snapItems = ref<ProfileSnapshotItem[]>([]);
 
 // Edit Profile modal
 const editOpen = ref(false);
@@ -490,25 +471,10 @@ function setSelectionNone(arr: string[]) {
   arr.splice(0, arr.length, NONE_SENTINEL);
 }
 
-async function openSnapshots(p: ProfileItem) {
-  snapTitle.value = `${p.name} · 历史有效快照与变更 Diff`;
+function openSnapshots(p: ProfileItem) {
+  snapProfileName.value = p.name;
   snapProfileId.value = p.id;
-  snapItems.value = [];
-  snapLoading.value = true;
   snapModalOpen.value = true;
-  try {
-    const res = await api<{ items: ProfileSnapshotItem[] }>(`/api/profiles/${p.id}/snapshots`);
-    snapItems.value = res.items;
-  } catch (err) {
-    snapModalOpen.value = false;
-    notify(err instanceof Error ? err.message : '加载历史快照失败', 'error');
-  } finally {
-    snapLoading.value = false;
-  }
-}
-
-function downloadSnapshot(snapId: number) {
-  window.location.href = `/api/profiles/${snapProfileId.value}/snapshots/${snapId}/yaml?download=1`;
 }
 
 async function saveProfile() {
@@ -667,6 +633,7 @@ onMounted(load);
               <span class="text-base font-semibold text-slate-900">{{ p.name }}</span>
               <Badge tone="neutral">{{ p.slug }}.yaml</Badge>
               <Badge :tone="p.enabled ? 'green' : 'red'">{{ p.enabled ? '已启用' : '已停用' }}</Badge>
+              <Badge v-if="p.pinned_snapshot_id" tone="amber">已锁定快照 #{{ p.pinned_snapshot_id }}</Badge>
               <Badge v-if="p.node_order.length > 0" tone="blue">已自定义节点序</Badge>
               <Badge v-if="p.excluded_keys.length > 0" tone="amber">排除 {{ p.excluded_keys.length }} 节点</Badge>
               <Badge v-if="p.node_include_regex || p.node_exclude_regex" tone="amber">正则过滤节点</Badge>
@@ -1299,80 +1266,14 @@ onMounted(load);
       </template>
     </Modal>
 
-    <!-- Snapshots & Diff Modal -->
-    <Modal :open="snapModalOpen" :title="snapTitle" max-width="max-w-2xl" @close="snapModalOpen = false">
-      <div v-if="snapLoading" class="py-10 text-center text-sm text-slate-400">加载历史快照中...</div>
-      <div v-else-if="snapItems.length === 0" class="py-10 text-center text-sm text-slate-400">
-        暂无历史有效快照（客户端拉取一次 Mihomo 订阅并校验通过后会自动归档，最多保留最近 3 份，用于异常时自动防断网兜底）。
-      </div>
-      <div v-else class="space-y-3">
-        <p class="text-xs text-slate-500">
-          当配置模板出现语法错误时，SubForge 会自动下发最新一份有效快照，避免路由器或客户端拉到坏配置断网。
-        </p>
-        <div
-          v-for="(snap, idx) in snapItems"
-          :key="snap.id"
-          class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-2">
-              <Badge :tone="idx === 0 ? 'green' : 'neutral'">{{ idx === 0 ? '最新有效版 (LKG)' : `历史 #${snap.id}` }}</Badge>
-              <span class="font-mono text-xs text-slate-500">{{ snap.content_hash.slice(0, 10) }}</span>
-              <span class="text-xs text-slate-400">{{ formatTime(snap.created_at) }}</span>
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" @click="downloadSnapshot(snap.id)">
-              <Download class="h-3.5 w-3.5" />
-              下载 YAML
-            </button>
-          </div>
-
-          <div class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
-            <span>节点 <strong>{{ snap.node_count }}</strong></span>
-            <span>策略组 <strong>{{ snap.group_count }}</strong></span>
-            <span>规则 <strong>{{ snap.rule_count.toLocaleString() }}</strong></span>
-            <span>体积 <strong>{{ formatBytes(snap.byte_length) }}</strong></span>
-          </div>
-
-          <div v-if="snap.diff" class="rounded-lg border border-slate-100 bg-slate-50 p-2.5 text-xs space-y-1">
-            <div class="font-medium text-slate-700">相对上一版变更摘要：</div>
-            <div v-if="snap.diff.addedNodes.length > 0" class="text-emerald-700">
-              + 新增 {{ snap.diff.addedNodes.length }} 个节点：{{ snap.diff.addedNodes.slice(0, 6).join('、') }}<span v-if="snap.diff.addedNodes.length > 6"> 等</span>
-            </div>
-            <div v-if="snap.diff.removedNodes.length > 0" class="text-rose-700">
-              - 移除 {{ snap.diff.removedNodes.length }} 个节点：{{ snap.diff.removedNodes.slice(0, 6).join('、') }}<span v-if="snap.diff.removedNodes.length > 6"> 等</span>
-            </div>
-            <div v-if="snap.diff.addedGroups.length > 0" class="text-emerald-700">
-              + 新增策略组：{{ snap.diff.addedGroups.join('、') }}
-            </div>
-            <div v-if="snap.diff.removedGroups.length > 0" class="text-rose-700">
-              - 移除策略组：{{ snap.diff.removedGroups.join('、') }}
-            </div>
-            <div v-if="snap.diff.ruleDelta !== 0" class="text-blue-700">
-              规则数变化：{{ snap.diff.ruleDelta > 0 ? `+${snap.diff.ruleDelta}` : snap.diff.ruleDelta }} 条
-            </div>
-            <div v-for="tc in snap.diff.templateChanges" :key="tc" class="text-amber-700 font-mono text-[11px]">
-              ~ {{ tc }}
-            </div>
-            <div
-              v-if="
-                snap.diff.addedNodes.length === 0 &&
-                snap.diff.removedNodes.length === 0 &&
-                snap.diff.addedGroups.length === 0 &&
-                snap.diff.removedGroups.length === 0 &&
-                snap.diff.ruleDelta === 0 &&
-                snap.diff.templateChanges.length === 0
-              "
-              class="text-slate-400"
-            >
-              仅节点参数或规则细节微调，节点/组列表与总数无变化。
-            </div>
-          </div>
-        </div>
-      </div>
-      <template #footer>
-        <button type="button" class="btn btn-secondary" @click="snapModalOpen = false">关闭</button>
-      </template>
-    </Modal>
+    <ProfileSnapshotsModal
+      v-if="snapModalOpen"
+      :open="snapModalOpen"
+      :profile-id="snapProfileId"
+      :profile-name="snapProfileName"
+      @close="snapModalOpen = false"
+      @changed="load"
+    />
 
     <QrModal
       v-if="qrOpen"

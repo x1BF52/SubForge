@@ -139,6 +139,7 @@ export interface ProfileItem {
   force_no_resolve: boolean;
   force_udp: 'inherit' | 'true' | 'false';
   dedupe_nodes: boolean;
+  pinned_snapshot_id?: number | null;
 }
 
 export interface ProfileTokenItem {
