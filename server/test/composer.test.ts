@@ -900,4 +900,102 @@ sniffer: null
     assert.ok(activeNames.includes('[A] SG Dup A'));
     assert.ok(activeNames.includes('[A] SG Dup B'));
   });
+
+  it('hardens node-name dialer-proxy rewrite, case-sensitive REGEX dedupe, and IP-CIDR domain unknown state', () => {
+    const ctx = makeContext();
+    // Custom relay node with emoji, and a chain referencing the node by its original name
+    ctx.customNodes.push({
+      id: 'node_relay',
+      name: '🇭🇰 中转机',
+      enabled: true,
+      proxy: { name: '🇭🇰 中转机', type: 'trojan', server: 'relay.example', port: 443, password: 'r' },
+      source_uri: '',
+      dialer_proxy: '',
+      tags: [],
+      sort_order: 2,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    ctx.chains[0].dialer_proxy = '🇭🇰 中转机';
+
+    // Two DOMAIN-REGEX rules differing only by case must NOT be collapsed by dedupe
+    ctx.customRules.push(
+      {
+        id: 'cr_re1',
+        rule_type: 'DOMAIN-REGEX',
+        payload: '^Api\\.Example\\.com$',
+        target: 'DIRECT',
+        no_resolve: false,
+        position: 'top',
+        comment: '',
+        enabled: true,
+        sort_order: 5,
+        flow_order: 50,
+        created_at: Date.now(),
+      },
+      {
+        id: 'cr_re2',
+        rule_type: 'DOMAIN-REGEX',
+        payload: '^api\\.example\\.com$',
+        target: 'DIRECT',
+        no_resolve: false,
+        position: 'top',
+        comment: '',
+        enabled: true,
+        sort_order: 6,
+        flow_order: 60,
+        created_at: Date.now(),
+      },
+      // Non-no-resolve IP-CIDR before MATCH should surface as unknown on domain queries
+      {
+        id: 'cr_ip_no_nr',
+        rule_type: 'IP-CIDR',
+        payload: '10.99.0.0/16',
+        target: 'DIRECT',
+        no_resolve: false,
+        position: 'top',
+        comment: '',
+        enabled: true,
+        sort_order: 7,
+        flow_order: 70,
+        created_at: Date.now(),
+      },
+      // SRC-PORT should be unknown even if destination port is given
+      {
+        id: 'cr_src_port',
+        rule_type: 'SRC-PORT',
+        payload: '443',
+        target: 'REJECT',
+        no_resolve: false,
+        position: 'top',
+        comment: '',
+        enabled: true,
+        sort_order: 8,
+        flow_order: 80,
+        created_at: Date.now(),
+      },
+    );
+
+    const profile = makeProfile({ strip_node_emoji: true, strip_group_emoji: true });
+    const composed = composeProfile(profile, ctx);
+    const parsed = yaml.load(composed.yaml) as {
+      proxies: Record<string, unknown>[];
+      rules: string[];
+    };
+
+    // Emoji stripped on node AND rewritten on chain's dialer-proxy referencing that node name
+    const chainProxy = parsed.proxies.find((p) => String(p.name).includes('链式美国'));
+    assert.ok(chainProxy);
+    assert.equal(chainProxy['dialer-proxy'], '中转机');
+
+    // Both case-distinct DOMAIN-REGEX rules preserved
+    assert.ok(parsed.rules.includes('DOMAIN-REGEX,^Api\\.Example\\.com$,DIRECT'));
+    assert.ok(parsed.rules.includes('DOMAIN-REGEX,^api\\.example\\.com$,DIRECT'));
+
+    // Tri-state simulator marks non-no-resolve IP-CIDR and SRC-PORT as unknown for domain:443
+    const sim = simulateRuleMatch(profile, 'unknown.app:443', undefined, ctx);
+    assert.equal(sim.queryType, 'domain');
+    assert.ok(sim.uncertainRules?.some((u) => u.rule.startsWith('IP-CIDR,10.99.0.0/16')));
+    assert.ok(sim.uncertainRules?.some((u) => u.rule.startsWith('SRC-PORT,443')));
+  });
 });

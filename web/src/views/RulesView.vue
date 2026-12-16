@@ -40,8 +40,9 @@ const rulesets = ref<RulesetItem[]>([]);
 const customRules = ref<CustomRuleItem[]>([]);
 const groups = ref<ProxyGroupItem[]>([]);
 const profiles = ref<ProfileItem[]>([]);
-const syncingId = ref<string | null>(null);
+const syncingIds = ref<Set<string>>(new Set());
 const syncingAll = ref(false);
+const reordering = ref(false);
 
 // Visual Pipeline & Simulator state
 const selectedProfileId = ref('');
@@ -243,6 +244,8 @@ watch(selectedProfileId, () => {
   loadPipeline();
 });
 
+let simReqSeq = 0;
+
 async function runSimulation(sample?: string) {
   if (sample) {
     simQuery.value = sample;
@@ -252,25 +255,43 @@ async function runSimulation(sample?: string) {
   }
   const q = simQuery.value.trim();
   if (!q || !selectedProfileId.value) return;
+
+  let portNum: number | undefined;
+  const rawPort = simPort.value.trim();
+  if (rawPort) {
+    const parsed = Number(rawPort);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      notify('目标端口必须为 1 ~ 65535 的整数', 'error');
+      return;
+    }
+    portNum = parsed;
+  }
+
+  const reqSeq = ++simReqSeq;
   simLoading.value = true;
   try {
-    const portNum = simPort.value.trim() ? Number(simPort.value.trim()) : undefined;
-    simResult.value = await api<RuleSimulationResult>(
+    const res = await api<RuleSimulationResult>(
       `/api/profiles/${selectedProfileId.value}/simulate-rule`,
       {
         method: 'POST',
         body: {
           query: q,
           network: simNetwork.value || undefined,
-          port: Number.isInteger(portNum) ? portNum : undefined,
+          port: portNum,
           process: simProcess.value.trim() || undefined,
         },
       },
     );
+    if (reqSeq !== simReqSeq) return;
+    simResult.value = res;
   } catch (err) {
+    if (reqSeq !== simReqSeq) return;
+    simResult.value = null;
     notify(err instanceof Error ? err.message : '模拟匹配失败', 'error');
   } finally {
-    simLoading.value = false;
+    if (reqSeq === simReqSeq) {
+      simLoading.value = false;
+    }
   }
 }
 
@@ -279,10 +300,12 @@ function getSimStepForStage(stageId: string) {
 }
 
 async function movePipelineStage(idx: number, delta: number) {
+  if (reordering.value) return;
   const nonMatchCount = pipelineStages.value.filter((s) => s.kind !== 'match').length;
   const targetIdx = idx + delta;
   if (idx < 0 || idx >= nonMatchCount || targetIdx < 0 || targetIdx >= nonMatchCount) return;
 
+  reordering.value = true;
   const prev = [...pipelineStages.value];
   const movable = pipelineStages.value.slice(0, nonMatchCount);
   const rest = pipelineStages.value.slice(nonMatchCount);
@@ -301,6 +324,8 @@ async function movePipelineStage(idx: number, delta: number) {
   } catch (err) {
     pipelineStages.value = prev;
     notify(err instanceof Error ? err.message : '流水线重排失败', 'error');
+  } finally {
+    reordering.value = false;
   }
 }
 
@@ -372,7 +397,10 @@ async function saveRs() {
 }
 
 async function syncOneRs(item: RulesetItem) {
-  syncingId.value = item.id;
+  if (syncingIds.value.has(item.id)) return;
+  const next = new Set(syncingIds.value);
+  next.add(item.id);
+  syncingIds.value = next;
   try {
     const res = await api<{ ok: boolean; ruleCount: number; error?: string }>(
       `/api/rulesets/${item.id}/sync`,
@@ -384,7 +412,9 @@ async function syncOneRs(item: RulesetItem) {
   } catch (err) {
     notify(err instanceof Error ? err.message : '同步失败', 'error');
   } finally {
-    syncingId.value = null;
+    const done = new Set(syncingIds.value);
+    done.delete(item.id);
+    syncingIds.value = done;
   }
 }
 
@@ -414,8 +444,10 @@ async function toggleRs(item: RulesetItem) {
 }
 
 async function moveRs(idx: number, delta: number) {
+  if (reordering.value) return;
   const targetIdx = idx + delta;
   if (targetIdx < 0 || targetIdx >= rulesets.value.length) return;
+  reordering.value = true;
   const prev = [...rulesets.value];
   const list = [...rulesets.value];
   const [moved] = list.splice(idx, 1);
@@ -427,6 +459,8 @@ async function moveRs(idx: number, delta: number) {
   } catch (err) {
     rulesets.value = prev;
     notify(err instanceof Error ? err.message : '排序保存失败', 'error');
+  } finally {
+    reordering.value = false;
   }
 }
 
@@ -441,13 +475,19 @@ async function deleteRs(item: RulesetItem) {
   }
 }
 
+let previewRsSeq = 0;
+
 async function openPreviewRs(item: RulesetItem) {
+  const seq = ++previewRsSeq;
   previewTitle.value = `${item.name} · 缓存规则预览`;
   previewOpen.value = true;
   previewRules.value = null;
   try {
-    previewRules.value = await api(`/api/rulesets/${item.id}/preview?limit=300`);
+    const res = await api<{ total: number; sample: string[] }>(`/api/rulesets/${item.id}/preview?limit=300`);
+    if (seq !== previewRsSeq) return;
+    previewRules.value = res;
   } catch (err) {
+    if (seq !== previewRsSeq) return;
     previewOpen.value = false;
     notify(err instanceof Error ? err.message : '预览失败', 'error');
   }
@@ -549,13 +589,24 @@ async function submitBulkRules() {
   }
 }
 
+function triggerDownload(url: string) {
+  const a = document.createElement('a');
+  a.href = url;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
 function exportCustomRules(format: 'yaml' | 'txt') {
-  window.location.href = `/api/custom-rules/export?format=${format}`;
+  triggerDownload(`/api/custom-rules/export?format=${format}`);
 }
 
 function exportComposedRules(format: 'yaml' | 'txt') {
-  if (!selectedProfileId.value) return;
-  window.location.href = `/api/profiles/${selectedProfileId.value}/export-rules?format=${format}`;
+  if (!selectedProfileId.value) {
+    notify('请先选择一个订阅方案后再导出', 'error');
+    return;
+  }
+  triggerDownload(`/api/profiles/${selectedProfileId.value}/export-rules?format=${format}`);
 }
 
 async function toggleCustomRule(item: CustomRuleItem) {
@@ -568,8 +619,10 @@ async function toggleCustomRule(item: CustomRuleItem) {
 }
 
 async function moveCustomRule(idx: number, delta: number) {
+  if (reordering.value) return;
   const targetIdx = idx + delta;
   if (targetIdx < 0 || targetIdx >= customRules.value.length) return;
+  reordering.value = true;
   const prev = [...customRules.value];
   const list = [...customRules.value];
   const [moved] = list.splice(idx, 1);
@@ -581,6 +634,8 @@ async function moveCustomRule(idx: number, delta: number) {
   } catch (err) {
     customRules.value = prev;
     notify(err instanceof Error ? err.message : '排序保存失败', 'error');
+  } finally {
+    reordering.value = false;
   }
 }
 
@@ -1008,8 +1063,8 @@ onMounted(load);
               </div>
               <span v-else class="text-[11px] text-slate-400">搜索中暂停排序</span>
               <div class="flex items-center gap-1.5">
-                <button type="button" class="btn btn-secondary btn-sm" :disabled="syncingId === rs.id" @click="syncOneRs(rs)">
-                  <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingId === rs.id }" />
+                <button type="button" class="btn btn-secondary btn-sm" :disabled="syncingIds.has(rs.id)" @click="syncOneRs(rs)">
+                  <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingIds.has(rs.id) }" />
                 </button>
                 <button type="button" class="btn btn-secondary btn-sm" @click="openPreviewRs(rs)">
                   <Eye class="h-3.5 w-3.5" />
@@ -1071,8 +1126,8 @@ onMounted(load);
                   </div>
                 </td>
                 <td class="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
-                  <button type="button" class="btn btn-secondary btn-sm" title="立即同步" :disabled="syncingId === rs.id" @click="syncOneRs(rs)">
-                    <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingId === rs.id }" />
+                  <button type="button" class="btn btn-secondary btn-sm" title="立即同步" :disabled="syncingIds.has(rs.id)" @click="syncOneRs(rs)">
+                    <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingIds.has(rs.id) }" />
                   </button>
                   <button type="button" class="btn btn-secondary btn-sm" title="预览规则" @click="openPreviewRs(rs)">
                     <Eye class="h-3.5 w-3.5" />

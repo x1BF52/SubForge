@@ -16,6 +16,45 @@ import { syncAllRulesets, syncRuleset } from '../services/sync.js';
 
 const VALID_FORMATS = new Set(['auto', 'classical', 'domain', 'ipcidr', 'list']);
 
+function validateOptionalProxyUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    const allowed = ['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks:'];
+    if (!allowed.includes(u.protocol)) return `不支持的代理协议 ${u.protocol}`;
+    return null;
+  } catch {
+    return '代理地址格式无效';
+  }
+}
+
+function removeIdFromProfileArray(
+  db: ReturnType<typeof getDb>,
+  column: 'ruleset_ids' | 'excluded_custom_rule_ids',
+  targetId: string,
+  useNoneSentinelOnEmpty: boolean,
+): void {
+  const rows = db.prepare(`SELECT id, ${column} AS arr FROM profiles`).all() as {
+    id: string;
+    arr: string;
+  }[];
+  const upd = db.prepare(`UPDATE profiles SET ${column} = ?, updated_at = ? WHERE id = ?`);
+  const now = Date.now();
+  for (const row of rows) {
+    try {
+      const list = JSON.parse(row.arr || '[]') as unknown;
+      if (!Array.isArray(list) || !list.includes(targetId)) continue;
+      const filtered = list.filter((x) => x !== targetId);
+      const next =
+        useNoneSentinelOnEmpty && filtered.length === 0 ? [NONE_SENTINEL] : filtered;
+      upd.run(JSON.stringify(next), now, row.id);
+    } catch {
+      // ignore malformed json
+    }
+  }
+}
+
 function getGlobalFlowBounds(): { minFlow: number; maxFlow: number } {
   const db = getDb();
   const cr = db
@@ -74,15 +113,18 @@ rulesetRoutes.post('/rulesets', async (c) => {
   if (!VALID_FORMATS.has(format)) {
     return c.json({ error: '不支持的规则集格式' }, 400);
   }
+  const fetchProxy = String(body.fetch_proxy || '').trim();
+  const proxyErr = validateOptionalProxyUrl(fetchProxy);
+  if (proxyErr) {
+    return c.json({ error: `抓取代理配置无效: ${proxyErr}` }, 400);
+  }
 
   const now = Date.now();
   const id = genId('rs');
   const maxOrderRow = getDb()
     .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM rulesets')
     .get() as { m: number };
-  const maxFlowRow = getDb()
-    .prepare('SELECT COALESCE(MAX(flow_order), 99990) AS m FROM rulesets')
-    .get() as { m: number };
+  const { maxFlow } = getGlobalFlowBounds();
 
   getDb()
     .prepare(`
@@ -99,10 +141,10 @@ rulesetRoutes.post('/rulesets', async (c) => {
       format,
       body.enabled === false ? 0 : 1,
       body.use_mirror === false ? 0 : 1,
-      String(body.fetch_proxy || '').trim(),
+      fetchProxy,
       body.no_resolve === false ? 0 : 1,
       maxOrderRow.m + 1,
-      maxFlowRow.m + 10,
+      maxFlow + 10,
       now,
       now,
     );
@@ -126,16 +168,39 @@ rulesetRoutes.post('/rulesets', async (c) => {
 
 rulesetRoutes.put('/rulesets/reorder', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { ids?: string[] };
-  const ids = Array.isArray(body.ids) ? body.ids : [];
-  // Preserve existing rulesets' flow_order slots while swapping which ruleset occupies each slot
-  const currentSlots = getDb()
-    .prepare('SELECT flow_order FROM rulesets ORDER BY flow_order ASC, sort_order ASC')
-    .all() as { flow_order: number }[];
-  const stmt = getDb().prepare('UPDATE rulesets SET sort_order = ?, flow_order = ? WHERE id = ?');
-  ids.forEach((id, idx) => {
-    const slotFlow = currentSlots[idx]?.flow_order ?? 100000 + idx * 10;
-    stmt.run(idx, slotFlow, String(id));
-  });
+  const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+  if (ids.length === 0) return c.json({ ok: true });
+
+  const db = getDb();
+  const getRow = db.prepare('SELECT flow_order FROM rulesets WHERE id = ?');
+  const stmt = db.prepare('UPDATE rulesets SET sort_order = ?, flow_order = ? WHERE id = ?');
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const valid: { id: string; flow: number }[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      const row = getRow.get(id) as { flow_order: number } | undefined;
+      if (row) {
+        seen.add(id);
+        valid.push({ id, flow: Number(row.flow_order) });
+      }
+    }
+    const rawSlots = valid.map((v) => v.flow).sort((a, b) => a - b);
+    const slots: number[] = [];
+    for (const s of rawSlots) {
+      const prev = slots[slots.length - 1];
+      slots.push(prev !== undefined && s <= prev ? prev + 1 : s);
+    }
+    valid.forEach((v, idx) => {
+      stmt.run(idx, slots[idx] ?? 100000 + idx * 10, v.id);
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });
 
@@ -221,12 +286,24 @@ rulesetRoutes.post('/rulesets/import-ini', async (c) => {
 
   const existingProfiles = listProfiles();
   if (body.dryRun === true) {
+    const replaceGroups = body.replaceGroups !== false;
+    const replaceRules = body.replaceRules !== false;
+    const resetProfileFilters = body.resetProfileFilters === true;
+    const willUpdateFinalTarget =
+      body.updateFinalTarget !== undefined
+        ? Boolean(body.updateFinalTarget)
+        : existingProfiles.length <= 1;
+    c.header('X-SubForge-No-Bump', '1');
     return c.json({
       preview: true,
       importedGroups: parsed.groups.length,
       importedCustomRules: parsed.flowItems.filter((i) => i.kind === 'custom_rule').length,
       importedRulesets: parsed.flowItems.filter((i) => i.kind === 'ruleset').length,
       finalTarget: parsed.finalTarget,
+      willUpdateFinalTarget,
+      replaceGroups,
+      replaceRules,
+      resetProfileFilters,
       warnings: parsed.warnings,
       groupNames: parsed.groups.map((g) => g.name),
       rulesetNames: parsed.flowItems
@@ -589,6 +666,12 @@ rulesetRoutes.put('/rulesets/:id', async (c) => {
   if (!VALID_FORMATS.has(format)) {
     return c.json({ error: '不支持的规则集格式' }, 400);
   }
+  const fetchProxy =
+    body.fetch_proxy !== undefined ? String(body.fetch_proxy).trim() : existing.fetch_proxy;
+  const proxyErr = validateOptionalProxyUrl(fetchProxy);
+  if (proxyErr) {
+    return c.json({ error: `抓取代理配置无效: ${proxyErr}` }, 400);
+  }
 
   getDb()
     .prepare(`
@@ -604,7 +687,7 @@ rulesetRoutes.put('/rulesets/:id', async (c) => {
       format,
       body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
       body.use_mirror !== undefined ? (body.use_mirror ? 1 : 0) : existing.use_mirror ? 1 : 0,
-      body.fetch_proxy !== undefined ? String(body.fetch_proxy).trim() : existing.fetch_proxy,
+      fetchProxy,
       body.no_resolve !== undefined ? (body.no_resolve ? 1 : 0) : existing.no_resolve ? 1 : 0,
       Date.now(),
       id,
@@ -616,8 +699,20 @@ rulesetRoutes.put('/rulesets/:id', async (c) => {
 
 rulesetRoutes.delete('/rulesets/:id', (c) => {
   const id = c.req.param('id');
-  const res = getDb().prepare('DELETE FROM rulesets WHERE id = ?').run(id);
-  if (res.changes === 0) return c.json({ error: '规则集不存在' }, 404);
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db.prepare('DELETE FROM rulesets WHERE id = ?').run(id);
+    if (res.changes === 0) {
+      db.exec('ROLLBACK');
+      return c.json({ error: '规则集不存在' }, 404);
+    }
+    removeIdFromProfileArray(db, 'ruleset_ids', id, true);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });
 
@@ -796,10 +891,13 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
   const mode = body.mode === 'replace' ? 'replace' : 'append';
   const position = body.position === 'bottom' ? 'bottom' : 'top';
   const { parsed, skipped } = parseCustomRulesInput(String(body.text || ''));
+  if (mode === 'replace' && parsed.length === 0) {
+    return c.json({ error: '未解析出任何有效规则，已取消替换操作', skipped }, 400);
+  }
 
   const db = getDb();
   const now = Date.now();
-  db.exec('BEGIN TRANSACTION');
+  db.exec('BEGIN IMMEDIATE');
   try {
     if (mode === 'replace') {
       db.prepare('DELETE FROM custom_rules WHERE position = ?').run(position);
@@ -829,9 +927,10 @@ rulesetRoutes.post('/custom-rules/bulk', async (c) => {
         position,
         r.comment,
         order++,
-        flowBase++,
+        flowBase,
         now,
       );
+      flowBase += 10;
     }
     db.exec('COMMIT');
   } catch (err) {
@@ -869,16 +968,39 @@ rulesetRoutes.get('/custom-rules/export', (c) => {
 
 rulesetRoutes.put('/custom-rules/reorder', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { ids?: string[] };
-  const ids = Array.isArray(body.ids) ? body.ids : [];
-  // Preserve existing custom rules' flow_order slots while swapping which rule occupies each slot
-  const currentSlots = getDb()
-    .prepare('SELECT flow_order FROM custom_rules ORDER BY flow_order ASC, sort_order ASC, created_at ASC')
-    .all() as { flow_order: number }[];
-  const stmt = getDb().prepare('UPDATE custom_rules SET sort_order = ?, flow_order = ? WHERE id = ?');
-  ids.forEach((id, idx) => {
-    const slotFlow = currentSlots[idx]?.flow_order ?? 1000 + idx;
-    stmt.run(idx, slotFlow, String(id));
-  });
+  const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+  if (ids.length === 0) return c.json({ ok: true });
+
+  const db = getDb();
+  const getRow = db.prepare('SELECT flow_order FROM custom_rules WHERE id = ?');
+  const stmt = db.prepare('UPDATE custom_rules SET sort_order = ?, flow_order = ? WHERE id = ?');
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const valid: { id: string; flow: number }[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      const row = getRow.get(id) as { flow_order: number } | undefined;
+      if (row) {
+        seen.add(id);
+        valid.push({ id, flow: Number(row.flow_order) });
+      }
+    }
+    const rawSlots = valid.map((v) => v.flow).sort((a, b) => a - b);
+    const slots: number[] = [];
+    for (const s of rawSlots) {
+      const prev = slots[slots.length - 1];
+      slots.push(prev !== undefined && s <= prev ? prev + 1 : s);
+    }
+    valid.forEach((v, idx) => {
+      stmt.run(idx, slots[idx] ?? 1000 + idx * 10, v.id);
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });
 
@@ -939,7 +1061,19 @@ rulesetRoutes.put('/custom-rules/:id', async (c) => {
 
 rulesetRoutes.delete('/custom-rules/:id', (c) => {
   const id = c.req.param('id');
-  const res = getDb().prepare('DELETE FROM custom_rules WHERE id = ?').run(id);
-  if (res.changes === 0) return c.json({ error: '规则不存在' }, 404);
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db.prepare('DELETE FROM custom_rules WHERE id = ?').run(id);
+    if (res.changes === 0) {
+      db.exec('ROLLBACK');
+      return c.json({ error: '规则不存在' }, 404);
+    }
+    removeIdFromProfileArray(db, 'excluded_custom_rule_ids', id, false);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });

@@ -27,11 +27,20 @@ function enrichToken(tok: ProfileTokenRecord, profileMap: Map<string, ProfileRec
 
 function parseExpiresAt(raw: unknown): { value: number | null; error?: string } {
   if (raw === null || raw === undefined || raw === '') return { value: null };
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !/^\d+$/.test(raw.trim()))) {
+    return { value: null, error: '无效的过期时间戳' };
+  }
   const num = Number(raw);
   if (!Number.isFinite(num) || num <= 0) {
     return { value: null, error: '无效的过期时间戳' };
   }
   return { value: Math.floor(num) };
+}
+
+function parseOptionalBool(raw: unknown, fallback: boolean): { value: boolean; error?: string } {
+  if (raw === undefined) return { value: fallback };
+  if (typeof raw !== 'boolean') return { value: fallback, error: 'enabled 必须为布尔值' };
+  return { value: raw };
 }
 
 tokenRoutes.get('/', (c) => {
@@ -50,37 +59,47 @@ tokenRoutes.post('/', async (c) => {
   const profile = getProfile(profileId);
   if (!profile) return c.json({ error: '所选绑定方案不存在' }, 400);
 
-  let token = String(body.token || '').trim();
-  if (token) {
-    if (!TOKEN_PATTERN.test(token)) {
-      return c.json(
-        { error: '自定义 Token 仅支持 3~128 位字母、数字、点(.)、下划线(_)或短横线(-)' },
-        400,
-      );
-    }
-    if (isTokenInUse(token)) {
-      return c.json({ error: '该 Token 已被其他方案或分发凭证占用，请更换' }, 409);
-    }
-  } else {
-    token = genToken();
-    while (isTokenInUse(token)) token = genToken();
-  }
-
   const parsedExp = parseExpiresAt(body.expires_at);
   if (parsedExp.error) return c.json({ error: parsedExp.error }, 400);
+  const parsedEnabled = parseOptionalBool(body.enabled, true);
+  if (parsedEnabled.error) return c.json({ error: parsedEnabled.error }, 400);
 
   const now = Date.now();
   const id = genId('tok');
   const note = String(body.note || '').trim().slice(0, 200);
+  const db = getDb();
 
-  getDb()
-    .prepare(`
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let token = String(body.token || '').trim();
+    if (token) {
+      if (!TOKEN_PATTERN.test(token)) {
+        db.exec('ROLLBACK');
+        return c.json(
+          { error: '自定义 Token 仅支持 3~128 位字母、数字、点(.)、下划线(_)或短横线(-)' },
+          400,
+        );
+      }
+      if (isTokenInUse(token)) {
+        db.exec('ROLLBACK');
+        return c.json({ error: '该 Token 已被其他方案或分发凭证占用，请更换' }, 409);
+      }
+    } else {
+      token = genToken();
+      while (isTokenInUse(token)) token = genToken();
+    }
+
+    db.prepare(`
       INSERT INTO profile_tokens (
         id, profile_id, name, token, enabled, expires_at, note,
         hit_count, last_used_at, last_ip, last_ua, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, '', '', ?, ?)
-    `)
-    .run(id, profileId, name, token, body.enabled === false ? 0 : 1, parsedExp.value, note, now, now);
+    `).run(id, profileId, name, token, parsedEnabled.value ? 1 : 0, parsedExp.value, note, now, now);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   const created = getProfileToken(id)!;
   const profileMap = new Map([[profile.id, profile]]);
@@ -102,39 +121,48 @@ tokenRoutes.put('/:id', async (c) => {
   const profile = getProfile(profileId);
   if (!profile) return c.json({ error: '所选绑定方案不存在' }, 400);
 
-  let token = existing.token;
-  if (body.token !== undefined) {
-    const candidate = String(body.token).trim();
-    if (!TOKEN_PATTERN.test(candidate)) {
-      return c.json(
-        { error: '自定义 Token 仅支持 3~128 位字母、数字、点(.)、下划线(_)或短横线(-)' },
-        400,
-      );
-    }
-    if (candidate !== existing.token && isTokenInUse(candidate, undefined, id)) {
-      return c.json({ error: '该 Token 已被其他方案或分发凭证占用，请更换' }, 409);
-    }
-    token = candidate;
-  }
-
   let expiresAt = existing.expires_at;
   if (body.expires_at !== undefined) {
     const parsedExp = parseExpiresAt(body.expires_at);
     if (parsedExp.error) return c.json({ error: parsedExp.error }, 400);
     expiresAt = parsedExp.value;
   }
+  const parsedEnabled = parseOptionalBool(body.enabled, existing.enabled);
+  if (parsedEnabled.error) return c.json({ error: parsedEnabled.error }, 400);
 
-  const enabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled ? 1 : 0;
   const note =
     body.note !== undefined ? String(body.note).trim().slice(0, 200) : existing.note;
 
-  getDb()
-    .prepare(`
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let token = existing.token;
+    if (body.token !== undefined) {
+      const candidate = String(body.token).trim();
+      if (!TOKEN_PATTERN.test(candidate)) {
+        db.exec('ROLLBACK');
+        return c.json(
+          { error: '自定义 Token 仅支持 3~128 位字母、数字、点(.)、下划线(_)或短横线(-)' },
+          400,
+        );
+      }
+      if (candidate !== existing.token && isTokenInUse(candidate, undefined, id)) {
+        db.exec('ROLLBACK');
+        return c.json({ error: '该 Token 已被其他方案或分发凭证占用，请更换' }, 409);
+      }
+      token = candidate;
+    }
+
+    db.prepare(`
       UPDATE profile_tokens
       SET profile_id = ?, name = ?, token = ?, enabled = ?, expires_at = ?, note = ?, updated_at = ?
       WHERE id = ?
-    `)
-    .run(profileId, name, token, enabled, expiresAt, note, Date.now(), id);
+    `).run(profileId, name, token, parsedEnabled.value ? 1 : 0, expiresAt, note, Date.now(), id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   const updated = getProfileToken(id)!;
   const profileMap = new Map([[profile.id, profile]]);
@@ -146,12 +174,21 @@ tokenRoutes.post('/:id/rotate', (c) => {
   const existing = getProfileToken(id);
   if (!existing) return c.json({ error: 'Token 不存在' }, 404);
 
-  let newToken = genToken();
-  while (isTokenInUse(newToken)) newToken = genToken();
-
-  getDb()
-    .prepare('UPDATE profile_tokens SET token = ?, updated_at = ? WHERE id = ?')
-    .run(newToken, Date.now(), id);
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let newToken = genToken();
+    while (isTokenInUse(newToken)) newToken = genToken();
+    db.prepare('UPDATE profile_tokens SET token = ?, updated_at = ? WHERE id = ?').run(
+      newToken,
+      Date.now(),
+      id,
+    );
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   const updated = getProfileToken(id)!;
   const prof = getProfile(updated.profile_id);

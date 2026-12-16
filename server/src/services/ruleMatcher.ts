@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { isIpRuleType } from '../parsers/ruleset.js';
 import type {
   ProfileRecord,
   RulePipelineStage,
@@ -90,6 +91,7 @@ interface RuleEvalContext {
   port?: number;
   network?: 'tcp' | 'udp';
   process?: string;
+  noResolve?: boolean;
 }
 
 type TriState = 'match' | 'miss' | 'unknown';
@@ -200,6 +202,9 @@ function evaluateRule(
     if (!children) return { state: 'unknown', reason: '逻辑规则表达式无法解析' };
 
     if (t === 'NOT') {
+      if (children.length !== 1) {
+        return { state: 'unknown', reason: 'NOT 仅允许包含一个子条件' };
+      }
       const sub = evaluateRule(children[0].ruleType, children[0].payload, ctx, depth + 1);
       if (sub.state === 'match') return { state: 'miss' };
       if (sub.state === 'miss') return { state: 'match' };
@@ -257,18 +262,27 @@ function evaluateRule(
 
   // IP CIDR rules
   if (t === 'IP-CIDR') {
-    if (!ctx.ipv4) return { state: 'miss' };
-    return { state: matchCidr(ctx.ipv4, payload, 4) ? 'match' : 'miss' };
+    if (ctx.ipv4) return { state: matchCidr(ctx.ipv4, payload, 4) ? 'match' : 'miss' };
+    if (ctx.domain && !ctx.noResolve) {
+      return { state: 'unknown', reason: '未设 no-resolve，域名需 DNS 解析后匹配 (IP-CIDR)' };
+    }
+    return { state: 'miss' };
   }
   if (t === 'IP-CIDR6') {
-    if (!ctx.ipv6) return { state: 'miss' };
-    return { state: matchCidr(ctx.ipv6, payload, 6) ? 'match' : 'miss' };
+    if (ctx.ipv6) return { state: matchCidr(ctx.ipv6, payload, 6) ? 'match' : 'miss' };
+    if (ctx.domain && !ctx.noResolve) {
+      return { state: 'unknown', reason: '未设 no-resolve，域名需 DNS 解析后匹配 (IP-CIDR6)' };
+    }
+    return { state: 'miss' };
   }
 
-  // Port rules
-  if (t === 'DST-PORT' || t === 'SRC-PORT' || t === 'IN-PORT') {
+  // Port rules (only DST-PORT matches destination ctx.port; SRC-PORT/IN-PORT require runtime client context)
+  if (t === 'DST-PORT') {
     if (ctx.port === undefined) return { state: 'unknown', reason: `未指定端口 (${t})` };
     return { state: matchPortSpec(ctx.port, payload) ? 'match' : 'miss' };
+  }
+  if (t === 'SRC-PORT' || t === 'IN-PORT') {
+    return { state: 'unknown', reason: `需客户端源/入站端口上下文 (${t})` };
   }
 
   // Network protocol rules
@@ -327,7 +341,7 @@ function buildStages(
   stages: InternalStage[];
   composed: ReturnType<typeof composeProfile>;
 } {
-  const composed = composeProfile(profile, data);
+  const composed = composeProfile(profile, data, { skipSerialize: true });
   const validTargets = new Set<string>([
     ...BUILTIN_TARGETS,
     ...composed.groupNames,
@@ -406,9 +420,11 @@ function buildStages(
       itemKeys: pendingCustom.map((cr) => `cr:${cr.id}`),
       rules: pendingCustom.map((cr) => {
         const target = mapTarget(cr.target);
-        const formatted = `${cr.rule_type.toUpperCase()},${cr.payload},${target}${cr.no_resolve ? ',no-resolve' : ''}`;
+        const typeUpper = cr.rule_type.toUpperCase();
+        const effNoResolve = (cr.no_resolve || profile.force_no_resolve) && isIpRuleType(typeUpper);
+        const formatted = `${typeUpper},${cr.payload},${target}${effNoResolve ? ',no-resolve' : ''}`;
         return {
-          ruleType: cr.rule_type.toUpperCase(),
+          ruleType: typeUpper,
           payload: cr.payload,
           target,
           formatted,
@@ -431,11 +447,12 @@ function buildStages(
         if (comma < 0) continue;
         const rType = entry.slice(0, comma).toUpperCase();
         const rPayload = entry.slice(comma + 1);
+        const effNoResolve = (rs.no_resolve || profile.force_no_resolve) && isIpRuleType(rType);
         rules.push({
           ruleType: rType,
           payload: rPayload,
           target,
-          formatted: `${rType},${rPayload},${target}`,
+          formatted: `${rType},${rPayload},${target}${effNoResolve ? ',no-resolve' : ''}`,
         });
       }
       stages.push({
@@ -497,7 +514,12 @@ export function analyzeRulePipeline(
         sampleRules.push(r.formatted);
         continue;
       }
-      const key = `${r.ruleType},${r.payload.toLowerCase()}`;
+      const caseSensitive =
+        r.ruleType === 'DOMAIN-REGEX' ||
+        r.ruleType === 'PROCESS-NAME-REGEX' ||
+        r.ruleType === 'PROCESS-PATH-REGEX' ||
+        r.ruleType === 'PROCESS-PATH';
+      const key = `${r.ruleType},${caseSensitive ? r.payload : r.payload.toLowerCase()}`;
       const earlierOwner = seenOwner.get(key);
       if (earlierOwner) {
         shadowedCount++;
@@ -540,7 +562,7 @@ function detectQueryType(raw: string, explicit?: string): 'domain' | 'ipv4' | 'i
   const ver = net.isIP(clean);
   if (ver === 4) return 'ipv4';
   if (ver === 6) return 'ipv6';
-  if (/\.(exe|app|bin|dll|so|dylib|com\.exe)$/i.test(clean)) return 'process';
+  if (/\.(exe|dll|dylib|com\.exe)$/i.test(clean)) return 'process';
   if (clean.includes('.')) return 'domain';
   return 'process';
 }
@@ -698,16 +720,28 @@ export function simulateRuleMatch(
 
     let checked = 0;
     let hit: StageRuleEntry | null = null;
+    let stageUnknownIpRecorded = false;
     for (const r of stage.rules) {
       checked++;
-      const res = evaluateRule(r.ruleType, r.payload, evalCtx);
+      const ruleNoResolve = r.formatted.endsWith(',no-resolve');
+      const res = evaluateRule(r.ruleType, r.payload, { ...evalCtx, noResolve: ruleNoResolve });
       if (res.state === 'match') {
         hit = r;
         break;
       }
       if (res.state === 'unknown') {
         skippedDynamicCount++;
-        if (uncertainRules.length < 20) {
+        const isIpCidrRule = r.ruleType === 'IP-CIDR' || r.ruleType === 'IP-CIDR6';
+        if (isIpCidrRule && stage.kind === 'ruleset') {
+          if (!stageUnknownIpRecorded && uncertainRules.length < 20) {
+            stageUnknownIpRecorded = true;
+            uncertainRules.push({
+              stageName: stage.name,
+              rule: r.formatted,
+              reason: res.reason || '需 DNS 解析后匹配',
+            });
+          }
+        } else if (uncertainRules.length < 20) {
           uncertainRules.push({
             stageName: stage.name,
             rule: r.formatted,

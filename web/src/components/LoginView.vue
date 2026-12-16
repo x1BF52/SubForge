@@ -20,6 +20,7 @@ const loading = ref(false);
 const errorMsg = ref('');
 
 async function submit() {
+  if (loading.value) return;
   errorMsg.value = '';
   if (!props.configured) {
     if (!setupToken.value.trim()) {

@@ -105,7 +105,11 @@ async function checkAuth() {
 }
 
 async function logout() {
-  await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } catch {
+    notify('退出请求异常，已清理本地登录态', 'info');
+  }
   authenticated.value = false;
   configured.value = true;
   mobileMenuOpen.value = false;

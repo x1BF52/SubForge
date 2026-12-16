@@ -1,5 +1,6 @@
 import net from 'node:net';
 import yaml from 'js-yaml';
+import { hasSuspiciousYamlAliases } from './subscription.js';
 
 export const KNOWN_RULE_TYPES = new Set([
   'DOMAIN',
@@ -68,12 +69,21 @@ function isBalancedParentheses(input: string): boolean {
     else if (s[i] === ')') {
       depth--;
       if (depth < 0) return false;
+      // The opening '(' at index 0 must match the closing ')' at the very last character (rejects "(A),(B)")
+      if (depth === 0 && i !== s.length - 1) return false;
     }
   }
   return depth === 0;
 }
 
-const IP_RULE_TYPES = new Set(['IP-CIDR', 'IP-CIDR6', 'IP-ASN', 'GEOIP', 'IP-SUFFIX']);
+const IP_RULE_TYPES = new Set([
+  'IP-CIDR',
+  'IP-CIDR6',
+  'SRC-IP-CIDR',
+  'IP-ASN',
+  'GEOIP',
+  'IP-SUFFIX',
+]);
 
 export function isIpRuleType(ruleType: string): boolean {
   return IP_RULE_TYPES.has(ruleType.toUpperCase());
@@ -89,7 +99,7 @@ export function isValidCidr(val: string, expectedVersion?: 4 | 6): boolean {
   if (expectedVersion && ver !== expectedVersion) return false;
 
   if (prefixPart !== null) {
-    if (!/^\d{1,3}$/.test(prefixPart)) return false;
+    if (!/^(0|[1-9]\d{0,2})$/.test(prefixPart)) return false;
     const prefix = Number(prefixPart);
     const maxBits = ver === 6 ? 128 : 32;
     if (prefix < 0 || prefix > maxBits) return false;
@@ -154,9 +164,19 @@ export function normalizeRuleEntry(
       firstUpper === 'DOMAIN-REGEX' ||
       firstUpper === 'PROCESS-NAME-REGEX' ||
       firstUpper === 'PROCESS-PATH-REGEX';
-    const payload = isRegexRule
-      ? line.slice(line.indexOf(',') + 1).trim()
-      : commaParts[1];
+    let payload: string;
+    if (isRegexRule) {
+      payload = line.slice(line.indexOf(',') + 1).trim();
+    } else if (LOGIC_RULE_TYPES.has(firstUpper)) {
+      // Preserve complete logical expression after first comma, stripping trailing inline comments / no-resolve
+      payload = line
+        .slice(line.indexOf(',') + 1)
+        .replace(/\s+#.*$/, '')
+        .replace(/,\s*no-resolve\s*$/i, '')
+        .trim();
+    } else {
+      payload = commaParts[1].replace(/\s+#.*$/, '').trim();
+    }
     if (!payload || /[\r\n]/.test(payload)) return null;
     if (LOGIC_RULE_TYPES.has(firstUpper) && !isBalancedParentheses(payload)) return null;
     if (firstUpper === 'IP-CIDR' && !isValidCidr(payload, 4)) return null;
@@ -215,7 +235,7 @@ export function parseRulesetContent(
 
   let entries: string[] = [];
 
-  if (/^\s*payload\s*:/m.test(text)) {
+  if (/^\s*payload\s*:/m.test(text) && !hasSuspiciousYamlAliases(text)) {
     try {
       const parsed = yaml.load(text);
       if (

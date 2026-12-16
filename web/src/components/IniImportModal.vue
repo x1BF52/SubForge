@@ -4,7 +4,7 @@ import { AlertTriangle, Eye, Upload } from 'lucide-vue-next';
 import { api } from '../api';
 import Modal from './Modal.vue';
 
-defineProps<{ open: boolean }>();
+const props = defineProps<{ open: boolean }>();
 
 const emit = defineEmits<{
   close: [];
@@ -47,6 +47,17 @@ watch(iniText, () => {
   iniPreview.value = null;
 });
 
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      iniPreview.value = null;
+      iniResetProfileFilters.value = false;
+      iniUpdateFinalTarget.value = false;
+    }
+  },
+);
+
 function handleIniFileUpload(e: Event) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
@@ -69,13 +80,15 @@ async function previewIniImport() {
       method: 'POST',
       body: {
         content: iniText.value,
+        replaceGroups: iniReplaceGroups.value,
+        replaceRules: iniReplaceRules.value,
+        resetProfileFilters: iniResetProfileFilters.value,
+        updateFinalTarget: iniUpdateFinalTarget.value,
         dryRun: true,
       },
     });
     iniPreview.value = res;
-    if (res.affectedProfiles.length <= 1 && res.finalTarget) {
-      iniUpdateFinalTarget.value = true;
-    }
+    iniUpdateFinalTarget.value = Boolean(res.affectedProfiles.length <= 1 && res.finalTarget);
   } catch (err) {
     notify(err instanceof Error ? err.message : '解析预览失败', 'error');
   } finally {
@@ -88,9 +101,12 @@ async function submitIniImport() {
     notify('请粘贴或选择 .ini 文件', 'error');
     return;
   }
+  const filterNote = iniResetProfileFilters.value
+    ? '（注意：将清空各方案原有策略组/规则集筛选）'
+    : '（已有方案筛选将按名称/URL 自动映射保留）';
   if (
     (iniReplaceGroups.value || iniReplaceRules.value) &&
-    !confirm('导入将覆盖已勾选替换的策略组/规则集与自定义规则（已有方案筛选默认按名称/URL 自动映射保留），确定继续？')
+    !confirm(`导入将覆盖已勾选替换的策略组/规则集与自定义规则${filterNote}，确定继续？`)
   ) {
     return;
   }
@@ -205,6 +221,9 @@ async function submitIniImport() {
             解析提示 ({{ iniPreview.warnings.length }})
           </div>
           <div v-for="(w, i) in iniPreview.warnings.slice(0, 8)" :key="i">• {{ w }}</div>
+          <div v-if="iniPreview.warnings.length > 8" class="text-amber-600/90">
+            … 其余 {{ iniPreview.warnings.length - 8 }} 条提示已省略
+          </div>
         </div>
       </div>
     </div>

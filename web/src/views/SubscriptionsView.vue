@@ -11,7 +11,7 @@ const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => voi
 const items = ref<SubscriptionItem[]>([]);
 const defaultExcludeRegex = ref('');
 const loading = ref(false);
-const syncingId = ref<string | null>(null);
+const syncingIds = ref<Set<string>>(new Set());
 const syncingAll = ref(false);
 
 const editModalOpen = ref(false);
@@ -185,7 +185,10 @@ async function save() {
 }
 
 async function syncOne(item: SubscriptionItem) {
-  syncingId.value = item.id;
+  if (syncingIds.value.has(item.id)) return;
+  const next = new Set(syncingIds.value);
+  next.add(item.id);
+  syncingIds.value = next;
   try {
     const res = await api<{
       ok: boolean;
@@ -208,7 +211,9 @@ async function syncOne(item: SubscriptionItem) {
   } catch (err) {
     notify(err instanceof Error ? err.message : '同步失败', 'error');
   } finally {
-    syncingId.value = null;
+    const done = new Set(syncingIds.value);
+    done.delete(item.id);
+    syncingIds.value = done;
   }
 }
 
@@ -252,14 +257,20 @@ async function toggleEnabled(item: SubscriptionItem) {
   }
 }
 
+let previewSubSeq = 0;
+
 async function openPreview(item: SubscriptionItem) {
+  const seq = ++previewSubSeq;
   previewTitle.value = `${item.name} · 清洗后节点预览`;
   previewSearch.value = '';
   previewOpen.value = true;
   previewData.value = null;
   try {
-    previewData.value = await api(`/api/subscriptions/${item.id}/nodes`);
+    const res = await api<typeof previewData.value>(`/api/subscriptions/${item.id}/nodes`);
+    if (seq !== previewSubSeq) return;
+    previewData.value = res;
   } catch (err) {
+    if (seq !== previewSubSeq) return;
     previewOpen.value = false;
     notify(err instanceof Error ? err.message : '预览失败', 'error');
   }
@@ -342,10 +353,10 @@ onMounted(load);
             <button
               type="button"
               class="btn btn-secondary btn-sm flex-1 sm:flex-none"
-              :disabled="syncingId === item.id"
+              :disabled="syncingIds.has(item.id)"
               @click="syncOne(item)"
             >
-              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingId === item.id }" />
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingIds.has(item.id) }" />
               同步
             </button>
             <button type="button" class="btn btn-secondary btn-sm flex-1 sm:flex-none" @click="openPreview(item)">

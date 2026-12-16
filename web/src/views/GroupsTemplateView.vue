@@ -83,18 +83,26 @@ async function createKeywordTab() {
       },
     });
     // Optionally attach the new keyword tab into the first select group
+    let attachWarning = '';
     if (kwForm.value.attachToMain) {
       const mainGroup = groups.value.find((g) => g.enabled && g.type === 'select');
       if (mainGroup && !mainGroup.static_proxies.includes(name)) {
         const nextStatic = [...mainGroup.static_proxies];
         nextStatic.splice(Math.min(2, nextStatic.length), 0, name);
-        await api(`/api/groups/${mainGroup.id}`, {
-          method: 'PUT',
-          body: { static_proxies: nextStatic },
-        });
+        try {
+          await api(`/api/groups/${mainGroup.id}`, {
+            method: 'PUT',
+            body: { static_proxies: nextStatic },
+          });
+        } catch (attachErr) {
+          attachWarning = `（已创建，但挂载到「${mainGroup.name}」失败：${attachErr instanceof Error ? attachErr.message : '未知错误'}）`;
+        }
       }
     }
-    notify(`已创建自定义关键词选项卡「${name}」`);
+    notify(
+      attachWarning ? `已创建选项卡「${name}」${attachWarning}` : `已创建自定义关键词选项卡「${name}」`,
+      attachWarning ? 'info' : 'success',
+    );
     kwModalOpen.value = false;
     await load();
   } catch (err) {
@@ -228,8 +236,16 @@ async function saveGroup() {
   savingGroup.value = true;
   try {
     if (editingId.value) {
-      await api(`/api/groups/${editingId.value}`, { method: 'PUT', body: payload });
-      notify('策略组已更新');
+      const res = await api<{ cascadedReferences?: number }>(`/api/groups/${editingId.value}`, {
+        method: 'PUT',
+        body: payload,
+      });
+      const cascaded = res.cascadedReferences || 0;
+      notify(
+        cascaded > 0
+          ? `策略组已更新，已自动级联更新 ${cascaded} 处关联引用`
+          : '策略组已更新',
+      );
     } else {
       await api('/api/groups', { method: 'POST', body: payload });
       notify('策略组已创建');

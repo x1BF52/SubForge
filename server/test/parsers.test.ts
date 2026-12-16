@@ -349,5 +349,39 @@ payload:
     const anyRoundTrip = parseProxyUri(proxyToUri(anyNode)!);
     assert.equal(anyRoundTrip?.['client-fingerprint'], 'chrome');
     assert.deepEqual(anyRoundTrip?.alpn, ['h2', 'http/1.1']);
+
+    // Base64-encoded Clash YAML subscription is decoded properly
+    const b64Clash = Buffer.from(
+      'proxies:\n  - { name: B64YAML, type: trojan, server: y.example, port: 443, password: pw }\n',
+    ).toString('base64');
+    const b64ClashParsed = parseSubscriptionContent(b64Clash);
+    assert.equal(b64ClashParsed.nodes.length, 1);
+    assert.equal(b64ClashParsed.nodes[0].name, 'B64YAML');
+
+    // HTTPS proxy preserves TLS on round-trip and does not force udp:true
+    const httpsNode = parseProxyUri('https://user:pass@proxy.example:8443#TLSProxy');
+    assert.ok(httpsNode);
+    assert.equal(httpsNode.tls, true);
+    assert.equal(httpsNode.udp, undefined);
+    const httpsExport = proxyToUri(httpsNode);
+    assert.ok(httpsExport?.startsWith('https://'));
+
+    // WireGuard URI with raw '/' in base64 private key parses cleanly
+    const wgSlash = parseProxyUri(
+      'wireguard://abc/def+ghi=@wg.example:51820/?publickey=pub123&address=10.0.0.2/32#WGSlash',
+    );
+    assert.ok(wgSlash);
+    assert.equal(wgSlash['private-key'], 'abc/def+ghi=');
+
+    // Reject broken logic rule "(A),(B)" (not wrapped in outer parens) and preserve INI regex commas
+    assert.equal(parseRulesetContent('AND,(NETWORK,UDP),(DST-PORT,443)', 'classical').length, 0);
+    const iniRegex = parseSubconverterIni(
+      '[custom]\nruleset=DIRECT,[]DOMAIN-REGEX,^foo[0-9]{1,3}\\.bar\\.com$\n',
+    );
+    assert.equal(iniRegex.flowItems.length, 1);
+    assert.equal(
+      iniRegex.flowItems[0].kind === 'custom_rule' ? iniRegex.flowItems[0].payload : '',
+      '^foo[0-9]{1,3}\\.bar\\.com$',
+    );
   });
 });

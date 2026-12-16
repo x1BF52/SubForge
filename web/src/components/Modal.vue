@@ -54,6 +54,9 @@ onUnmounted(() => {
       @click.self="emit('close')"
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        :aria-label="title"
         class="flex max-h-[92dvh] sm:max-h-[90vh] w-full flex-col rounded-t-2xl sm:rounded-xl border border-slate-200 bg-white shadow-xl"
         :class="maxWidth || 'max-w-xl'"
       >

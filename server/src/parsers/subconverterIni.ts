@@ -199,29 +199,60 @@ export function parseSubconverterIni(rawText: string): ParsedSubconverterIni {
       const rest = value.slice(firstComma + 1).trim();
       if (!target || !rest) continue;
 
-      // Inline rule: []FINAL or []RULE-TYPE,PAYLOAD[,no-resolve] (supports AND/OR/NOT nested parens)
+      // Inline rule: []FINAL or []RULE-TYPE,PAYLOAD[,no-resolve] (supports AND/OR/NOT nested parens & regex commas)
       if (rest.startsWith('[]')) {
-        const inlineExpr = rest.slice(2).trim();
-        const parts = splitRuleFields(inlineExpr);
-        const ruleType = (parts[0] || '').toUpperCase();
+        const rawInline = rest.slice(2).trim();
+        const firstInlineComma = rawInline.indexOf(',');
+        const rawType = (firstInlineComma >= 0 ? rawInline.slice(0, firstInlineComma) : rawInline)
+          .replace(/\s+[;#].*$/, '')
+          .trim()
+          .toUpperCase();
 
-        if (ruleType === 'FINAL' || ruleType === 'MATCH') {
+        if (rawType === 'FINAL' || rawType === 'MATCH') {
           finalTarget = target;
           lastComment = '';
           continue;
         }
 
-        const payload = parts[1] || '';
-        const noResolve = parts.slice(2).some((p) => p.toLowerCase() === 'no-resolve');
-        const err = validateCustomRuleInput(ruleType, payload, target);
+        const isRegexRule =
+          rawType === 'DOMAIN-REGEX' ||
+          rawType === 'PROCESS-NAME-REGEX' ||
+          rawType === 'PROCESS-PATH-REGEX';
+        const isLogicRule = rawType === 'AND' || rawType === 'OR' || rawType === 'NOT';
+
+        let payload = '';
+        let noResolve = false;
+        if (isRegexRule && firstInlineComma >= 0) {
+          let tail = rawInline.slice(firstInlineComma + 1).trim();
+          if (/,\s*no-resolve\s*$/i.test(tail)) {
+            noResolve = true;
+            tail = tail.replace(/,\s*no-resolve\s*$/i, '').trim();
+          }
+          payload = tail;
+        } else if (isLogicRule && firstInlineComma >= 0) {
+          let tail = rawInline.slice(firstInlineComma + 1).replace(/\s+[;#].*$/, '').trim();
+          if (/,\s*no-resolve\s*$/i.test(tail)) {
+            noResolve = true;
+            tail = tail.replace(/,\s*no-resolve\s*$/i, '').trim();
+          }
+          payload = tail;
+        } else {
+          const cleanInline = rawInline.replace(/\s+[;#].*$/, '').trim();
+          const parts = splitRuleFields(cleanInline);
+          payload = parts[1] || '';
+          noResolve = parts.slice(2).some((p) => p.toLowerCase() === 'no-resolve');
+        }
+
+        const err = validateCustomRuleInput(rawType, payload, target);
         if (err) {
-          warnings.push(`跳过无效规则 "${inlineExpr}": ${err}`);
+          warnings.push(`跳过无效规则 "${rawInline}": ${err}`);
+          lastComment = '';
           continue;
         }
 
         flowItems.push({
           kind: 'custom_rule',
-          rule_type: ruleType,
+          rule_type: rawType,
           payload,
           target,
           no_resolve: noResolve,

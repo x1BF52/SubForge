@@ -56,7 +56,7 @@ function normalizeProxyNode(item: ProxyNode): ProxyNode {
   };
 }
 
-function hasSuspiciousYamlAliases(text: string): boolean {
+export function hasSuspiciousYamlAliases(text: string): boolean {
   // Guard against billion-laughs / YAML alias expansion bombs
   const anchors = text.match(/(?:^|[\s:[-])&[A-Za-z0-9_-]+/g)?.length || 0;
   const aliases = text.match(/(?:^|[\s:[-])\*[A-Za-z0-9_-]+/g)?.length || 0;
@@ -104,7 +104,13 @@ function tryBase64Decode(text: string): string | null {
     const normalized = compact.replace(/-/g, '+').replace(/_/g, '/');
     const pad = (4 - (normalized.length % 4)) % 4;
     const decoded = Buffer.from(normalized + '='.repeat(pad), 'base64').toString('utf8');
-    if (decoded.includes('://')) return decoded;
+    if (
+      decoded.includes('://') ||
+      decoded.includes('proxies:') ||
+      decoded.includes('server:')
+    ) {
+      return decoded;
+    }
     return null;
   } catch {
     return null;
@@ -134,12 +140,16 @@ export function parseSubscriptionContent(rawText: string): {
     }
   }
 
-  // 3. Try Base64 encoded URI list
+  // 3. Try Base64 encoded URI list or Base64 encoded Clash YAML
   const decoded = tryBase64Decode(text);
   if (decoded) {
     const b64Nodes = parseUriLines(decoded);
     if (b64Nodes.length > 0) {
       return { nodes: b64Nodes, detectedFormat: 'base64' };
+    }
+    const b64YamlNodes = tryParseClashYaml(decoded);
+    if (b64YamlNodes && b64YamlNodes.length > 0) {
+      return { nodes: b64YamlNodes, detectedFormat: 'clash-yaml' };
     }
   }
 

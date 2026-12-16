@@ -67,19 +67,25 @@ const isOrderFiltered = computed(
   () => Boolean(orderSearch.value.trim()) || orderSourceFilter.value !== 'all',
 );
 
+let loadOrderSeq = 0;
+
 async function reloadOrderNodes(profileId: string) {
+  const seq = ++loadOrderSeq;
   try {
     const res = await api<{ nodes: ProfileNodeItem[] }>(`/api/profiles/${profileId}/nodes`);
+    if (seq !== loadOrderSeq) return;
     orderNodes.value = res.nodes;
   } catch (err) {
+    if (seq !== loadOrderSeq) return;
     notify(err instanceof Error ? err.message : '加载节点列表失败', 'error');
   }
 }
 
 watch(
-  () => [props.open, props.profile] as const,
-  async ([isOpen, p]) => {
-    if (!isOpen || !p) return;
+  () => [props.open, props.profile?.id] as const,
+  async ([isOpen, profileId]) => {
+    const p = props.profile;
+    if (!isOpen || !p || !profileId) return;
     orderSearch.value = '';
     orderSourceFilter.value = 'all';
     orderDirty.value = false;
@@ -128,8 +134,13 @@ function moveNodeToEdge(stableKey: string, edge: 'top' | 'bottom') {
   orderDirty.value = true;
 }
 
-function onDragStart(idx: number) {
+function onDragStart(idx: number, e: DragEvent) {
   dragIndex.value = idx;
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move';
+    // Required by Firefox for HTML5 drag-and-drop to initiate
+    e.dataTransfer.setData('text/plain', String(idx));
+  }
 }
 
 function onDragOver(idx: number) {
@@ -147,9 +158,18 @@ function onDrop(targetIdx: number) {
     dragOverIndex.value = null;
     return;
   }
+  const fromIdx = dragIndex.value;
+  // Highlight border is rendered on the top edge of targetIdx, so dragging downwards
+  // should insert directly BEFORE targetIdx (accounting for the removed element).
+  const insertIdx = fromIdx < targetIdx ? targetIdx - 1 : targetIdx;
+  if (insertIdx === fromIdx) {
+    dragIndex.value = null;
+    dragOverIndex.value = null;
+    return;
+  }
   const list = [...orderNodes.value];
-  const [moved] = list.splice(dragIndex.value, 1);
-  list.splice(targetIdx, 0, moved);
+  const [moved] = list.splice(fromIdx, 1);
+  list.splice(insertIdx, 0, moved);
   orderNodes.value = list;
   orderDirty.value = true;
   dragIndex.value = null;
@@ -220,6 +240,7 @@ async function saveNodeOrder() {
 }
 
 function handleClose() {
+  if (orderSaving.value) return;
   if (orderDirty.value && !confirm('节点排序修改尚未保存，确定放弃修改并关闭？')) {
     return;
   }
@@ -261,7 +282,7 @@ function handleClose() {
         <div class="flex flex-col justify-between space-y-3">
           <div>
             <div class="mb-1.5 text-xs font-semibold text-slate-700">第二层：自动排序器</div>
-            <select v-model="orderAutoSort" class="select w-full">
+            <select v-model="orderAutoSort" class="select w-full" @change="orderDirty = true">
               <option value="region_natural">按地区顺序（港→台→日→新→美→欧）+ 自然序</option>
               <option value="name_natural">按节点名称自然排序 (1, 2, ..., 10)</option>
               <option value="none">保持来源原始顺序</option>
@@ -340,7 +361,7 @@ function handleClose() {
               'sm:cursor-grab sm:active:cursor-grabbing': !isOrderFiltered,
               'border-t-2 !border-t-blue-500 bg-blue-50/30': dragOverIndex === fullIdx && dragIndex !== fullIdx,
             }"
-            @dragstart="onDragStart(fullIdx)"
+            @dragstart="onDragStart(fullIdx, $event)"
             @dragover.prevent="onDragOver(fullIdx)"
             @dragend="onDragEnd"
             @drop="onDrop(fullIdx)"

@@ -35,9 +35,21 @@ function pruneMapBySize<T>(map: Map<string, T>, maxSize: number): void {
   }
 }
 
+function pruneSubRateMap(now: number): void {
+  if (subRateMap.size <= MAX_SUB_RATE_IPS) return;
+  for (const [key, list] of subRateMap.entries()) {
+    const active = list.filter((t) => now - t < SUB_WINDOW_MS);
+    if (active.length === 0) subRateMap.delete(key);
+    else subRateMap.set(key, active);
+  }
+  if (subRateMap.size > MAX_SUB_RATE_IPS) {
+    pruneMapBySize(subRateMap, MAX_SUB_RATE_IPS);
+  }
+}
+
 function checkSubRateLimit(ip: string): boolean {
   const now = Date.now();
-  pruneMapBySize(subRateMap, MAX_SUB_RATE_IPS);
+  pruneSubRateMap(now);
   const timestamps = (subRateMap.get(ip) || []).filter((t) => now - t < SUB_WINDOW_MS);
   if (timestamps.length >= SUB_MAX_PER_MIN) {
     subRateMap.set(ip, timestamps);
@@ -46,6 +58,20 @@ function checkSubRateLimit(ip: string): boolean {
   timestamps.push(now);
   subRateMap.set(ip, timestamps);
   return true;
+}
+
+function matchesIfNoneMatch(headerValue: string, etag: string): boolean {
+  const trimmed = headerValue.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+  const normalize = (tag: string) => tag.trim().replace(/^W\//i, '');
+  const target = normalize(etag);
+  return trimmed
+    .split(',')
+    .some((part) => {
+      const p = part.trim();
+      return p === '*' || normalize(p) === target;
+    });
 }
 
 function timingSafeStringEqual(a: string, b: string): boolean {
@@ -180,7 +206,7 @@ function serveProfile(
   const userinfoHeader = cached.userinfoHeader;
 
   const ifNoneMatch = (c.req.header('if-none-match') || '').trim();
-  if (ifNoneMatch && ifNoneMatch === etag) {
+  if (ifNoneMatch && matchesIfNoneMatch(ifNoneMatch, etag)) {
     insertAuditLog({
       profile_id: profile.id,
       profile_name: profile.name,
@@ -196,11 +222,18 @@ function serveProfile(
     const notModifiedHeaders: Record<string, string> = {
       ETag: etag,
       'Cache-Control': 'no-cache',
+      Vary: 'Accept-Encoding',
       'Profile-Update-Interval': updateIntervalHeader,
       'profile-title': profileTitleHeader,
     };
     if (userinfoHeader) {
       notModifiedHeaders['Subscription-Userinfo'] = userinfoHeader;
+    }
+    if (cached.usedFallback) {
+      notModifiedHeaders['X-SubForge-Fallback'] = 'last-known-good';
+    }
+    if (cached.pinnedSnapshotId) {
+      notModifiedHeaders['X-SubForge-Pinned-Snapshot'] = String(cached.pinnedSnapshotId);
     }
     return new Response(null, {
       status: 304,

@@ -176,7 +176,15 @@ systemRoutes.get('/backup', (c) => {
 
   const subscriptions = includeCache
     ? rawSubs
-    : rawSubs.map((row) => ({ ...row, cached_nodes: '[]', raw_node_count: 0, last_sync_at: null, last_status: 'never' }));
+    : rawSubs.map((row) => ({
+        ...row,
+        cached_nodes: '[]',
+        node_fingerprints: '{}',
+        userinfo: '{}',
+        raw_node_count: 0,
+        last_sync_at: null,
+        last_status: 'never',
+      }));
   const rulesets = includeCache
     ? rawRulesets
     : rawRulesets.map((row) => ({ ...row, cached_rules: '[]', rule_count: 0, last_sync_at: null, last_status: 'never' }));
@@ -233,7 +241,7 @@ systemRoutes.post('/restore', async (c) => {
     allowedColumns[t] = new Set(cols.map((col) => col.name));
   }
 
-  db.exec('BEGIN TRANSACTION');
+  db.exec('BEGIN IMMEDIATE');
   try {
     if (body.settings && typeof body.settings === 'object') {
       const s = body.settings as Record<string, unknown>;
@@ -291,11 +299,12 @@ systemRoutes.post('/restore', async (c) => {
         'pinned_keys',
         'excluded_keys',
         'ruleset_ids',
+        'excluded_custom_rule_ids',
         'group_ids',
       ],
     };
     const jsonObjectColumns: Record<string, string[]> = {
-      subscriptions: ['userinfo'],
+      subscriptions: ['userinfo', 'node_fingerprints'],
       custom_nodes: ['proxy_json'],
       chain_proxies: ['override_json'],
     };
@@ -342,9 +351,14 @@ systemRoutes.post('/restore', async (c) => {
         }
         const entries = Object.entries(record).filter(([k]) => allowedColumns[table].has(k));
         if (entries.length === 0) continue;
-        const colNames = entries.map(([k]) => `"${k.replace(/"/g, '""')}"`).join(', ');
-        const placeholders = entries.map(() => '?').join(', ');
-        const values = entries.map(([, v]) =>
+        // Snapshots are not included in backup and CASCADE-deleted with profiles; clear dangling pinned_snapshot_id
+        const sanitizedEntries: [string, unknown][] =
+          table === 'profiles'
+            ? entries.map(([k, v]): [string, unknown] => (k === 'pinned_snapshot_id' ? [k, null] : [k, v]))
+            : entries;
+        const colNames = sanitizedEntries.map(([k]) => `"${k.replace(/"/g, '""')}"`).join(', ');
+        const placeholders = sanitizedEntries.map(() => '?').join(', ');
+        const values = sanitizedEntries.map(([, v]) =>
           v === null || v === undefined ? null : typeof v === 'object' ? JSON.stringify(v) : v,
         );
         db.prepare(`INSERT INTO "${table}" (${colNames}) VALUES (${placeholders})`).run(

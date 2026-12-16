@@ -18,8 +18,11 @@ import { fetchText } from './fetcher.js';
 
 function sanitizeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  // Redact query strings / credentials in URLs if present in error messages
-  return raw.replace(/(https?:\/\/)([^\s/?#]+)([^\s]*)/gi, '$1[redacted-host]').slice(0, 500);
+  // Redact credentials and query strings in HTTP/SOCKS URLs
+  return raw
+    .replace(/((?:https?|socks5?h?):\/\/)([^\s/?#]+)([^\s]*)/gi, '$1[redacted-host]')
+    .replace(/[^\s/@:]+:[^\s/@]+@/g, '[redacted-auth]@')
+    .slice(0, 500);
 }
 
 const inFlightSubSyncs = new Map<string, Promise<SyncSubscriptionResult>>();
@@ -81,6 +84,21 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
       throw new Error('未解析出任何有效节点（已保留上次缓存）');
     }
 
+    // Abnormal node-count shrinkage protection for subscriptions (e.g. upstream error page parsed as 1 bogus node)
+    if (
+      sub.cached_nodes.length >= 10 &&
+      nodes.length < Math.max(3, Math.floor(sub.cached_nodes.length * 0.1))
+    ) {
+      const shrinkMsg = `节点数量异常骤降（原 ${sub.cached_nodes.length} 个 → 新 ${nodes.length} 个），已拒绝覆盖并保留上次缓存`;
+      emitAlert({
+        key: `sub-shrink:${id}`,
+        level: 'error',
+        title: `机场「${sub.name}」节点数异常骤降被拦截`,
+        message: shrinkMsg,
+      });
+      throw new Error(shrinkMsg);
+    }
+
     const prevNames = new Set(sub.cached_nodes.map((n) => n.name));
     const nextNames = new Set(nodes.map((n) => n.name));
     let addedCount = 0;
@@ -89,10 +107,9 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
     for (const name of prevNames) if (!nextNames.has(name)) removedCount++;
 
     const parsedUserinfo = parseUserinfoHeader(res.headers['subscription-userinfo']);
+    // Full-replace userinfo when upstream returns a valid header so stale expire/total fields don't linger
     const mergedUserinfo =
-      Object.keys(parsedUserinfo).length > 0
-        ? { ...(sub.userinfo || {}), ...parsedUserinfo }
-        : sub.userinfo;
+      Object.keys(parsedUserinfo).length > 0 ? parsedUserinfo : sub.userinfo;
 
     // Guard against concurrent URL edit while fetch was in flight
     const latest = getSubscription(id);
@@ -114,13 +131,14 @@ async function doSyncSubscription(id: string): Promise<SyncSubscriptionResult> {
     );
     const contentChanged = nextNodesJson !== prevNodesJson || nextUserinfoJson !== prevUserinfoJson;
 
+    const writeNow = Date.now();
     getDb()
       .prepare(`
         UPDATE subscriptions
         SET cached_nodes = ?, node_fingerprints = ?, raw_node_count = ?, userinfo = ?, last_sync_at = ?, last_status = 'ok', last_error = '', updated_at = ?
         WHERE id = ?
       `)
-      .run(nextNodesJson, nextFingerprintsJson, nodes.length, nextUserinfoJson, now, now, id);
+      .run(nextNodesJson, nextFingerprintsJson, nodes.length, nextUserinfoJson, writeNow, writeNow, id);
 
     clearSyncBackoff(`sub:${id}`);
     if (contentChanged) {
@@ -256,7 +274,7 @@ async function doSyncRuleset(id: string): Promise<SyncRulesetResult> {
     }
 
     // Abnormal shrinkage protection for large rulesets (e.g. upstream returned error page with a few parseable lines)
-    if (rs.rule_count >= 100 && rules.length < Math.min(50, Math.floor(rs.rule_count * 0.1))) {
+    if (rs.rule_count >= 100 && rules.length < Math.max(50, Math.floor(rs.rule_count * 0.1))) {
       const shrinkMsg = `规则数量异常骤降（原 ${rs.rule_count} 条 → 新 ${rules.length} 条），已拒绝覆盖并保留上次缓存`;
       emitAlert({
         key: `rs-shrink:${id}`,

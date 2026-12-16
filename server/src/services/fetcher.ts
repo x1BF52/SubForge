@@ -123,6 +123,19 @@ export function isPrivateOrReservedIp(ip: string): boolean {
       const v4 = `${parts[6] >> 8}.${parts[6] & 0xff}.${parts[7] >> 8}.${parts[7] & 0xff}`;
       return isPrivateIpv4(v4);
     }
+    // IPv4-compatible ::a.b.c.d (excluding :: and ::1 already handled above)
+    if (parts.slice(0, 6).every((p) => p === 0)) {
+      const v4 = `${parts[6] >> 8}.${parts[6] & 0xff}.${parts[7] >> 8}.${parts[7] & 0xff}`;
+      return isPrivateIpv4(v4);
+    }
+    // IPv4-translated ::ffff:0:a.b.c.d
+    if (parts.slice(0, 4).every((p) => p === 0) && parts[4] === 0xffff && parts[5] === 0) {
+      const v4 = `${parts[6] >> 8}.${parts[6] & 0xff}.${parts[7] >> 8}.${parts[7] & 0xff}`;
+      return isPrivateIpv4(v4);
+    }
+    // Teredo 2001:0000::/32 & discard-only 100::/64
+    if (parts[0] === 0x2001 && parts[1] === 0) return true;
+    if (parts[0] === 0x0100 && parts[1] === 0 && parts[2] === 0 && parts[3] === 0) return true;
     // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
     if (parts[0] === 0x0064 && parts[1] === 0xff9b) return true;
     // 6to4 2002::/16 (embeds IPv4)
@@ -197,7 +210,7 @@ export async function assertSafeFetchTarget(rawUrl: string, viaProxy: boolean): 
  * Custom DNS lookup pinned into undici's TCP connect step so the validated IP is the exact
  * address connected to (eliminating DNS Rebinding TOCTOU while preserving TLS SNI & Host header).
  */
-function createSsrfSafeAgent(attempt = 0): Agent {
+export function createSsrfSafeAgent(attempt = 0): Agent {
   return new Agent({
     connect: {
       timeout: 8_000,
@@ -402,6 +415,9 @@ export async function fetchText(rawUrl: string, options: FetchOptions = {}): Pro
   }
 
   const viaHttpProxy = Boolean(proxyUrl && /^https?:\/\//i.test(proxyUrl));
+  if (proxyUrl && !viaHttpProxy) {
+    throw new Error('代理地址协议不受支持，请使用 http://、https:// 或 socks5:// 开头');
+  }
   const maxAttempts = viaHttpProxy ? 2 : 3;
   let lastError: unknown;
 

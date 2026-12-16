@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -30,7 +29,11 @@ jobs:
       - name: Verify generated configs with real Mihomo core (mihomo -t)
         run: |
           MIHOMO_VER="v1.19.35"
-          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-amd64-${MIHOMO_VER}.gz" | gunzip > /tmp/mihomo
+          ASSET="mihomo-linux-amd64-${MIHOMO_VER}.gz"
+          EXPECTED_SHA256="1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a"
+          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/${ASSET}" -o "/tmp/${ASSET}"
+          echo "${EXPECTED_SHA256}  /tmp/${ASSET}" | sha256sum -c -
+          gunzip -c "/tmp/${ASSET}" > /tmp/mihomo
           chmod +x /tmp/mihomo
           node --input-type=module -e '
             import fs from "node:fs";
@@ -201,6 +204,9 @@ jobs:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3

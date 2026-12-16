@@ -56,6 +56,18 @@ chainRoutes.get('/', (c) => {
   });
 });
 
+const LANDING_KEY_PATTERN = /^(custom:[^\s]+|sub:[^:\s]+:.+)$/;
+
+function sanitizeOverrideJson(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    cleaned[k] = v;
+  }
+  return cleaned;
+}
+
 chainRoutes.post('/', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const name = String(body.name || '').trim();
@@ -63,6 +75,9 @@ chainRoutes.post('/', async (c) => {
   const dialerProxy = String(body.dialer_proxy || '').trim();
   if (!name || !landingKey || !dialerProxy) {
     return c.json({ error: '名称、落地节点、前置中转代理均为必填项' }, 400);
+  }
+  if (!LANDING_KEY_PATTERN.test(landingKey)) {
+    return c.json({ error: '无效的落地节点标识格式' }, 400);
   }
 
   const now = Date.now();
@@ -82,11 +97,7 @@ chainRoutes.post('/', async (c) => {
       body.enabled === false ? 0 : 1,
       landingKey,
       dialerProxy,
-      JSON.stringify(
-        body.override_json && typeof body.override_json === 'object' && !Array.isArray(body.override_json)
-          ? body.override_json
-          : {},
-      ),
+      JSON.stringify(sanitizeOverrideJson(body.override_json)),
       maxOrderRow.m + 1,
       now,
       now,
@@ -109,6 +120,9 @@ chainRoutes.put('/:id', async (c) => {
   if (!name || !landingKey || !dialerProxy) {
     return c.json({ error: '名称、落地节点、前置中转代理不能为空' }, 400);
   }
+  if (!LANDING_KEY_PATTERN.test(landingKey)) {
+    return c.json({ error: '无效的落地节点标识格式' }, 400);
+  }
 
   getDb()
     .prepare(`
@@ -122,8 +136,8 @@ chainRoutes.put('/:id', async (c) => {
       landingKey,
       dialerProxy,
       JSON.stringify(
-        body.override_json && typeof body.override_json === 'object' && !Array.isArray(body.override_json)
-          ? body.override_json
+        body.override_json !== undefined
+          ? sanitizeOverrideJson(body.override_json)
           : existing.override_json,
       ),
       Date.now(),

@@ -16,7 +16,7 @@ const notify = inject<(text: string, type?: 'success' | 'error' | 'info') => voi
 
 const catalogItems = ref<RulesetCatalogItem[]>([]);
 const catalogCategory = ref('全部');
-const catalogAddingKey = ref<string | null>(null);
+const catalogAddingKeys = ref<Set<string>>(new Set());
 const catalogTargets = ref<Record<string, string>>({});
 
 const catalogCategories = computed(() => {
@@ -37,9 +37,11 @@ watch(
     try {
       const res = await api<{ items: RulesetCatalogItem[] }>('/api/rulesets/catalog');
       catalogItems.value = res.items;
-      const targets: Record<string, string> = {};
+      const targets: Record<string, string> = { ...catalogTargets.value };
       for (const item of res.items) {
-        targets[item.key] = item.defaultTarget;
+        if (!targets[item.key]) {
+          targets[item.key] = item.defaultTarget;
+        }
       }
       catalogTargets.value = targets;
     } catch (err) {
@@ -50,7 +52,10 @@ watch(
 );
 
 async function addFromCatalog(item: RulesetCatalogItem) {
-  catalogAddingKey.value = item.key;
+  if (catalogAddingKeys.value.has(item.key) || item.alreadyAdded) return;
+  const nextSet = new Set(catalogAddingKeys.value);
+  nextSet.add(item.key);
+  catalogAddingKeys.value = nextSet;
   try {
     const target = catalogTargets.value[item.key] || item.defaultTarget;
     const res = await api<{ sync?: { ok: boolean; ruleCount: number; error?: string } }>(
@@ -79,7 +84,9 @@ async function addFromCatalog(item: RulesetCatalogItem) {
   } catch (err) {
     notify(err instanceof Error ? err.message : '添加失败', 'error');
   } finally {
-    catalogAddingKey.value = null;
+    const doneSet = new Set(catalogAddingKeys.value);
+    doneSet.delete(item.key);
+    catalogAddingKeys.value = doneSet;
   }
 }
 </script>
@@ -129,10 +136,10 @@ async function addFromCatalog(item: RulesetCatalogItem) {
               type="button"
               class="btn btn-sm shrink-0"
               :class="item.alreadyAdded ? 'btn-secondary' : 'btn-primary'"
-              :disabled="item.alreadyAdded || catalogAddingKey === item.key"
+              :disabled="item.alreadyAdded || catalogAddingKeys.has(item.key)"
               @click="addFromCatalog(item)"
             >
-              {{ item.alreadyAdded ? '已添加' : catalogAddingKey === item.key ? '同步中...' : '一键添加' }}
+              {{ item.alreadyAdded ? '已添加' : catalogAddingKeys.has(item.key) ? '同步中...' : '一键添加' }}
             </button>
           </div>
         </div>

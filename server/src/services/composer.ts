@@ -1,6 +1,6 @@
 import yaml from 'js-yaml';
 import { DEFAULT_BASE_TEMPLATE_YAML } from '../db/defaults.js';
-import { computeNodeFingerprint } from '../db/fingerprint.js';
+import { computeNodeEndpointKey, computeNodeFingerprint } from '../db/fingerprint.js';
 import {
   getSetting,
   listChainProxies,
@@ -326,9 +326,14 @@ export function getSubscriptionUnavailableReason(
   return null;
 }
 
+export interface ComposeProfileOptions {
+  skipSerialize?: boolean;
+}
+
 export function composeProfile(
   profile: ProfileRecord,
   data: ComposeContextData = loadComposeContextData({ rulesetIds: profile.ruleset_ids }),
+  options: ComposeProfileOptions = {},
 ): ComposedResult {
   const issues: ValidationIssue[] = [];
   const nowMs = Date.now();
@@ -446,8 +451,10 @@ export function composeProfile(
       const secondColon = k.indexOf(':', 4);
       if (secondColon <= 4) continue;
       const subId = k.slice(4, secondColon);
-      const rawOldName = k.slice(secondColon + 1).replace(/#\d+$/, '');
-      const oldFp = subHistoryMap.get(subId)?.[rawOldName];
+      const rawTail = k.slice(secondColon + 1);
+      const history = subHistoryMap.get(subId);
+      // Look up full name first (preserving legitimate node names ending in #2), then strip dup suffix
+      const oldFp = history?.[rawTail] || history?.[rawTail.replace(/#\d+$/, '')];
       if (!oldFp) continue;
       const candidates = (fpToCurrentKeys.get(`${subId}:${oldFp}`) || []).filter(
         (cand) => !claimed.has(cand),
@@ -666,32 +673,41 @@ export function composeProfile(
 
   // Deduplicate node display names (applying strip_node_emoji & avoiding collisions with group names)
   const usedNames = new Set<string>([...BUILTIN_TARGETS, ...seenGroupName]);
+  const nodeNameMap = new Map<string, string>();
   const finalAllNodes: ResolvedNode[] = ordered.map((item) => {
-    let candidate = profile.strip_node_emoji ? stripEmoji(item.proxy.name) : item.proxy.name;
+    const rawDisplayName = item.proxy.name;
+    let candidate = profile.strip_node_emoji ? stripEmoji(rawDisplayName) : rawDisplayName;
     if (usedNames.has(candidate)) {
       let n = 2;
       while (usedNames.has(`${candidate} (${n})`)) n++;
       candidate = `${candidate} (${n})`;
     }
     usedNames.add(candidate);
+    if (!nodeNameMap.has(rawDisplayName)) nodeNameMap.set(rawDisplayName, candidate);
+    if (!nodeNameMap.has(item.originalName)) nodeNameMap.set(item.originalName, candidate);
 
     const nextProxy: ProxyNode = { ...item.proxy, name: candidate };
     if (profile.force_udp === 'true') nextProxy.udp = true;
     else if (profile.force_udp === 'false') nextProxy.udp = false;
-
-    // Rewrite dialer-proxy if it pointed to a group whose emoji was stripped
-    if (typeof nextProxy['dialer-proxy'] === 'string' && nextProxy['dialer-proxy'].trim()) {
-      const rawDp = nextProxy['dialer-proxy'].trim();
-      if (groupNameMap.has(rawDp)) {
-        nextProxy['dialer-proxy'] = groupNameMap.get(rawDp)!;
-      }
-    }
 
     return {
       ...item,
       proxy: nextProxy,
     };
   });
+
+  // Second pass: rewrite dialer-proxy against both groupNameMap and nodeNameMap (covers emoji strip & dedupe rename)
+  for (const item of finalAllNodes) {
+    const rawDp = item.proxy['dialer-proxy'];
+    if (typeof rawDp === 'string' && rawDp.trim()) {
+      const trimmedDp = rawDp.trim();
+      if (groupNameMap.has(trimmedDp)) {
+        item.proxy['dialer-proxy'] = groupNameMap.get(trimmedDp)!;
+      } else if (nodeNameMap.has(trimmedDp)) {
+        item.proxy['dialer-proxy'] = nodeNameMap.get(trimmedDp)!;
+      }
+    }
+  }
 
   let activeNodes = finalAllNodes.filter((n) => !n.excluded);
 
@@ -720,23 +736,7 @@ export function composeProfile(
   if (profile.dedupe_nodes) {
     const seenEndpoint = new Set<string>();
     activeNodes = activeNodes.filter((n) => {
-      const p = n.proxy;
-      const wsOpts = p['ws-opts'] as Record<string, unknown> | undefined;
-      const grpcOpts = p['grpc-opts'] as Record<string, unknown> | undefined;
-      const realityOpts = p['reality-opts'] as Record<string, unknown> | undefined;
-      const ep = [
-        p.type,
-        String(p.server).toLowerCase(),
-        p.port,
-        String(p['dialer-proxy'] || ''),
-        String(p.uuid || ''),
-        String(p.password || ''),
-        String(p.sni || p.servername || ''),
-        String(p.network || ''),
-        String(wsOpts?.path || ''),
-        String(grpcOpts?.['grpc-service-name'] || ''),
-        String(realityOpts?.['public-key'] || ''),
-      ].join('|');
+      const ep = computeNodeEndpointKey(n.proxy);
       if (seenEndpoint.has(ep)) return false;
       seenEndpoint.add(ep);
       return true;
@@ -766,7 +766,7 @@ export function composeProfile(
       if (sourceFilter.size > 0 && !sourceFilter.has(node.sourceId)) continue;
       if (node.proxy['dialer-proxy'] === grp.name) continue;
       if (incRe && !incRe.test(node.proxy.name) && !incRe.test(node.originalName)) continue;
-      if (excRe && excRe.test(node.proxy.name)) continue;
+      if (excRe && (excRe.test(node.proxy.name) || excRe.test(node.originalName))) continue;
       matched.push(node.proxy.name);
     }
     groupMatchedNodes.set(grp.name, matched);
@@ -903,6 +903,7 @@ export function composeProfile(
 
   if (droppedChainNames.size > 0) {
     sanitizedProxies = sanitizedProxies.filter((p) => !droppedChainNames.has(p.name));
+    activeNodes = activeNodes.filter((n) => !droppedChainNames.has(n.proxy.name));
     for (const name of droppedChainNames) activeProxyNameSet.delete(name);
     for (const grp of compiledGroups) {
       const remaining = grp.proxies.filter((member) => !droppedChainNames.has(member));
@@ -931,12 +932,22 @@ export function composeProfile(
   const finalRules: string[] = [];
   const seenRuleKey = new Set<string>();
 
+  const CASE_SENSITIVE_RULE_TYPES = new Set([
+    'DOMAIN-REGEX',
+    'PROCESS-NAME-REGEX',
+    'PROCESS-PATH-REGEX',
+    'PROCESS-PATH',
+  ]);
+
   const pushRule = (ruleType: string, payload: string, rawTarget: string, noResolve: boolean) => {
     const typeUpper = ruleType.toUpperCase();
     const mappedTarget = mapGroupName(rawTarget);
     const resolvedTarget = validTargets.has(mappedTarget) ? mappedTarget : fallbackTarget;
     const effectiveNoResolve = (noResolve || profile.force_no_resolve) && isIpRuleType(typeUpper);
-    const dedupeKey = `${typeUpper},${payload.toLowerCase()}`;
+    const dedupePayload = CASE_SENSITIVE_RULE_TYPES.has(typeUpper)
+      ? payload
+      : payload.toLowerCase();
+    const dedupeKey = `${typeUpper},${dedupePayload}`;
     if (seenRuleKey.has(dedupeKey)) return;
     seenRuleKey.add(dedupeKey);
 
@@ -1065,12 +1076,14 @@ export function composeProfile(
   baseObj['proxy-groups'] = compiledGroups;
   baseObj.rules = finalRules;
 
-  const yamlStr = yaml.dump(baseObj, {
-    lineWidth: -1,
-    noRefs: true,
-    quotingType: '"',
-    forceQuotes: false,
-  });
+  const yamlStr = options.skipSerialize
+    ? ''
+    : yaml.dump(baseObj, {
+        lineWidth: -1,
+        noRefs: true,
+        quotingType: '"',
+        forceQuotes: false,
+      });
 
   // 9. Aggregate Subscription-Userinfo across active subscriptions
   let userinfo: SubscriptionUserinfo | null = null;
@@ -1083,13 +1096,17 @@ export function composeProfile(
 
     for (const sub of activeSubs) {
       const ui = sub.userinfo;
+      if (!ui || typeof ui !== 'object') continue;
       if (ui.total !== undefined || ui.upload !== undefined || ui.download !== undefined) {
         hasAny = true;
-        upload += ui.upload || 0;
-        download += ui.download || 0;
-        total += ui.total || 0;
+        upload = Math.min(Number.MAX_SAFE_INTEGER, upload + (Number.isFinite(ui.upload) ? ui.upload! : 0));
+        download = Math.min(
+          Number.MAX_SAFE_INTEGER,
+          download + (Number.isFinite(ui.download) ? ui.download! : 0),
+        );
+        total = Math.min(Number.MAX_SAFE_INTEGER, total + (Number.isFinite(ui.total) ? ui.total! : 0));
       }
-      if (ui.expire && ui.expire > 0) {
+      if (ui.expire && Number.isFinite(ui.expire) && ui.expire > 0) {
         hasAny = true;
         const expSec = Math.floor(normalizeExpireMs(ui.expire) / 1000);
         if (earliestExpire === undefined || expSec < earliestExpire) {
@@ -1103,11 +1120,16 @@ export function composeProfile(
   }
 
   // 10. Base64 pure node export
-  const uris = activeNodes
-    .filter((n) => !n.isChain)
-    .map((n) => proxyToUri(n.proxy))
-    .filter((u): u is string => Boolean(u));
-  const base64 = Buffer.from(uris.join('\n'), 'utf8').toString('base64');
+  const base64 = options.skipSerialize
+    ? ''
+    : Buffer.from(
+        activeNodes
+          .filter((n) => !n.isChain)
+          .map((n) => proxyToUri(n.proxy))
+          .filter((u): u is string => Boolean(u))
+          .join('\n'),
+        'utf8',
+      ).toString('base64');
 
   if (activeNodes.length === 0) {
     issues.push({

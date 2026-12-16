@@ -9,9 +9,16 @@ import {
   listProxyGroups,
   setSetting,
 } from '../db/index.js';
-import { BUILTIN_TARGETS } from '../services/composer.js';
+import { BUILTIN_TARGETS, NONE_SENTINEL } from '../services/composer.js';
 
 const VALID_GROUP_TYPES = new Set(['select', 'url-test', 'fallback', 'load-balance']);
+
+function parseBoundedInt(raw: unknown, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
 
 export const groupRoutes = new Hono();
 
@@ -56,8 +63,8 @@ groupRoutes.post('/groups', async (c) => {
       JSON.stringify(Array.isArray(body.static_proxies) ? body.static_proxies : []),
       body.include_all_proxies ? 1 : 0,
       String(body.url || 'https://www.gstatic.com/generate_204'),
-      Number(body.interval || 300),
-      Number(body.tolerance || 50),
+      parseBoundedInt(body.interval, 300, 10, 86400),
+      parseBoundedInt(body.tolerance, 50, 0, 5000),
       body.lazy === false ? 0 : 1,
       String(body.strategy || 'consistent-hashing'),
       body.enabled === false ? 0 : 1,
@@ -71,8 +78,16 @@ groupRoutes.post('/groups', async (c) => {
 groupRoutes.put('/groups/reorder', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { ids?: string[] };
   const ids = Array.isArray(body.ids) ? body.ids : [];
-  const stmt = getDb().prepare('UPDATE proxy_groups SET sort_order = ? WHERE id = ?');
-  ids.forEach((id, idx) => stmt.run(idx, String(id)));
+  const db = getDb();
+  const stmt = db.prepare('UPDATE proxy_groups SET sort_order = ? WHERE id = ?');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    ids.forEach((id, idx) => stmt.run(idx, String(id)));
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });
 
@@ -125,8 +140,8 @@ groupRoutes.put('/groups/:id', async (c) => {
           ? 1
           : 0,
       body.url !== undefined ? String(body.url) : existing.url,
-      body.interval !== undefined ? Number(body.interval) : existing.interval,
-      body.tolerance !== undefined ? Number(body.tolerance) : existing.tolerance,
+      body.interval !== undefined ? parseBoundedInt(body.interval, existing.interval, 10, 86400) : existing.interval,
+      body.tolerance !== undefined ? parseBoundedInt(body.tolerance, existing.tolerance, 0, 5000) : existing.tolerance,
       body.lazy !== undefined ? (body.lazy ? 1 : 0) : existing.lazy ? 1 : 0,
       body.strategy !== undefined ? String(body.strategy) : existing.strategy,
       body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
@@ -180,8 +195,54 @@ groupRoutes.put('/groups/:id', async (c) => {
 
 groupRoutes.delete('/groups/:id', (c) => {
   const id = c.req.param('id');
-  const res = getDb().prepare('DELETE FROM proxy_groups WHERE id = ?').run(id);
-  if (res.changes === 0) return c.json({ error: '策略组不存在' }, 404);
+  const existing = getProxyGroup(id);
+  if (!existing) return c.json({ error: '策略组不存在' }, 404);
+
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM proxy_groups WHERE id = ?').run(id);
+
+    // Clean up deleted group id from profiles.group_ids (preserve explicit empty via NONE_SENTINEL)
+    const profiles = db.prepare('SELECT id, group_ids FROM profiles').all() as {
+      id: string;
+      group_ids: string;
+    }[];
+    const updProf = db.prepare('UPDATE profiles SET group_ids = ?, updated_at = ? WHERE id = ?');
+    const now = Date.now();
+    for (const p of profiles) {
+      try {
+        const list = JSON.parse(p.group_ids || '[]') as unknown;
+        if (!Array.isArray(list) || !list.includes(id)) continue;
+        const filtered = list.filter((x) => x !== id);
+        const next = filtered.length === 0 ? [NONE_SENTINEL] : filtered;
+        updProf.run(JSON.stringify(next), now, p.id);
+      } catch {
+        // ignore malformed json
+      }
+    }
+
+    // Remove deleted group name from other groups' static_proxies
+    const otherGroups = db.prepare('SELECT id, static_proxies FROM proxy_groups').all() as {
+      id: string;
+      static_proxies: string;
+    }[];
+    const updStatic = db.prepare('UPDATE proxy_groups SET static_proxies = ? WHERE id = ?');
+    for (const g of otherGroups) {
+      try {
+        const list = JSON.parse(g.static_proxies || '[]') as unknown;
+        if (!Array.isArray(list) || !list.includes(existing.name)) continue;
+        updStatic.run(JSON.stringify(list.filter((x) => x !== existing.name)), g.id);
+      } catch {
+        // ignore malformed json
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });
 

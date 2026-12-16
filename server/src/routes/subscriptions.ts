@@ -1,11 +1,24 @@
 import { Hono } from 'hono';
 import { DEFAULT_EXCLUDE_REGEX } from '../db/defaults.js';
 import { genId, getDb, getSubscription, listSubscriptions } from '../db/index.js';
-import { processSubscriptionNodes } from '../services/composer.js';
+import { NONE_SENTINEL, processSubscriptionNodes } from '../services/composer.js';
 import { syncAllSubscriptions, syncSubscription } from '../services/sync.js';
 
 const VALID_OVERRIDES = new Set(['inherit', 'true', 'false']);
 const VALID_GROUP_TYPES = new Set(['select', 'url-test', 'fallback', 'load-balance']);
+
+function validateOptionalProxyUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    const allowed = ['http:', 'https:', 'socks5:', 'socks5h:', 'socks4:', 'socks:'];
+    if (!allowed.includes(u.protocol)) return `不支持的代理协议 ${u.protocol}`;
+    return null;
+  } catch {
+    return '代理地址格式无效';
+  }
+}
 
 function sanitizeRenameRules(raw: unknown) {
   if (!Array.isArray(raw)) return [];
@@ -63,6 +76,11 @@ subscriptionRoutes.post('/', async (c) => {
   if (!VALID_GROUP_TYPES.has(autoGroupType)) {
     return c.json({ error: '无效的机场策略组类型' }, 400);
   }
+  const fetchProxy = String(body.fetch_proxy || '').trim();
+  const proxyErr = validateOptionalProxyUrl(fetchProxy);
+  if (proxyErr) {
+    return c.json({ error: `抓取代理配置无效: ${proxyErr}` }, 400);
+  }
 
   getDb()
     .prepare(`
@@ -79,7 +97,7 @@ subscriptionRoutes.post('/', async (c) => {
       url,
       body.enabled === false ? 0 : 1,
       String(body.user_agent || 'clash-verge/v2.2.3').trim(),
-      String(body.fetch_proxy || '').trim(),
+      fetchProxy,
       String(body.prefix ?? `[${name}] `),
       String(body.include_regex || '').trim(),
       String(body.exclude_regex ?? DEFAULT_EXCLUDE_REGEX).trim(),
@@ -145,6 +163,12 @@ subscriptionRoutes.put('/:id', async (c) => {
   if (!VALID_GROUP_TYPES.has(autoGroupType)) {
     return c.json({ error: '无效的机场策略组类型' }, 400);
   }
+  const fetchProxy =
+    body.fetch_proxy !== undefined ? String(body.fetch_proxy).trim() : existing.fetch_proxy;
+  const proxyErr = validateOptionalProxyUrl(fetchProxy);
+  if (proxyErr) {
+    return c.json({ error: `抓取代理配置无效: ${proxyErr}` }, 400);
+  }
 
   getDb()
     .prepare(`
@@ -161,7 +185,7 @@ subscriptionRoutes.put('/:id', async (c) => {
       url,
       body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
       body.user_agent !== undefined ? String(body.user_agent).trim() : existing.user_agent,
-      body.fetch_proxy !== undefined ? String(body.fetch_proxy).trim() : existing.fetch_proxy,
+      fetchProxy,
       body.prefix !== undefined ? String(body.prefix) : existing.prefix,
       body.include_regex !== undefined ? String(body.include_regex) : existing.include_regex,
       body.exclude_regex !== undefined ? String(body.exclude_regex) : existing.exclude_regex,
@@ -194,8 +218,49 @@ subscriptionRoutes.put('/:id', async (c) => {
 
 subscriptionRoutes.delete('/:id', (c) => {
   const id = c.req.param('id');
-  const res = getDb().prepare('DELETE FROM subscriptions WHERE id = ?').run(id);
-  if (res.changes === 0) return c.json({ error: '订阅不存在' }, 404);
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db.prepare('DELETE FROM subscriptions WHERE id = ?').run(id);
+    if (res.changes === 0) {
+      db.exec('ROLLBACK');
+      return c.json({ error: '订阅不存在' }, 404);
+    }
+    const profiles = db.prepare('SELECT id, source_ids, source_order FROM profiles').all() as {
+      id: string;
+      source_ids: string;
+      source_order: string;
+    }[];
+    const upd = db.prepare(
+      'UPDATE profiles SET source_ids = ?, source_order = ?, updated_at = ? WHERE id = ?',
+    );
+    const now = Date.now();
+    for (const p of profiles) {
+      try {
+        const srcIds = JSON.parse(p.source_ids || '[]') as unknown;
+        const srcOrder = JSON.parse(p.source_order || '[]') as unknown;
+        const hasInIds = Array.isArray(srcIds) && srcIds.includes(id);
+        const hasInOrder = Array.isArray(srcOrder) && srcOrder.includes(id);
+        if (!hasInIds && !hasInOrder) continue;
+        const nextIds = hasInIds
+          ? (() => {
+              const filtered = (srcIds as string[]).filter((x) => x !== id);
+              return filtered.length === 0 ? [NONE_SENTINEL] : filtered;
+            })()
+          : srcIds;
+        const nextOrder = hasInOrder
+          ? (srcOrder as string[]).filter((x) => x !== id)
+          : srcOrder;
+        upd.run(JSON.stringify(nextIds), JSON.stringify(nextOrder), now, p.id);
+      } catch {
+        // ignore malformed json
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return c.json({ ok: true });
 });
 

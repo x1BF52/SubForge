@@ -83,7 +83,14 @@ export function getClientIp(c: Context): string {
     const realIp = c.req.header('x-real-ip');
     if (realIp) return realIp.trim().slice(0, 64);
     const xff = c.req.header('x-forwarded-for');
-    if (xff) return xff.split(',')[0].trim().slice(0, 64);
+    if (xff) {
+      // Use the rightmost entry appended by the trusted reverse proxy to prevent client XFF spoofing
+      const parts = xff
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1].slice(0, 64);
+    }
   }
   try {
     const info = getConnInfo(c);
@@ -234,12 +241,16 @@ export async function verifyCsrfOrigin(c: Context, next: Next): Promise<Response
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
     return next();
   }
+  const secFetchSite = (c.req.header('sec-fetch-site') || '').toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return c.json({ error: 'Forbidden: cross-site request rejected' }, 403);
+  }
+  const expectedHost =
+    (config.trustProxy ? c.req.header('x-forwarded-host') : undefined) ||
+    c.req.header('host') ||
+    '';
   const origin = c.req.header('origin');
   if (origin) {
-    const expectedHost =
-      (config.trustProxy ? c.req.header('x-forwarded-host') : undefined) ||
-      c.req.header('host') ||
-      '';
     try {
       const originHost = new URL(origin).host;
       if (expectedHost && originHost.toLowerCase() !== expectedHost.toLowerCase()) {
@@ -247,6 +258,18 @@ export async function verifyCsrfOrigin(c: Context, next: Next): Promise<Response
       }
     } catch {
       return c.json({ error: 'Forbidden: invalid Origin header' }, 403);
+    }
+  } else {
+    const referer = c.req.header('referer');
+    if (referer) {
+      try {
+        const refHost = new URL(referer).host;
+        if (expectedHost && refHost.toLowerCase() !== expectedHost.toLowerCase()) {
+          return c.json({ error: 'Forbidden: cross-origin referer rejected' }, 403);
+        }
+      } catch {
+        return c.json({ error: 'Forbidden: invalid Referer header' }, 403);
+      }
     }
   }
   return next();

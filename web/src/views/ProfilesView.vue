@@ -179,12 +179,19 @@ const filteredTokens = computed(() => {
 });
 
 const finalTargetOptions = computed(() => {
-  const names = groups.value.map((g) => g.name);
-  const set = new Set<string>([...names, 'DIRECT', 'REJECT']);
-  if (form.value.final_target && !set.has(form.value.final_target)) {
-    return [form.value.final_target, ...names, 'DIRECT', 'REJECT'];
-  }
-  return [...names, 'DIRECT', 'REJECT'];
+  const seen = new Set<string>();
+  const list: string[] = [];
+  const push = (val: string) => {
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      list.push(val);
+    }
+  };
+  if (form.value.final_target) push(form.value.final_target);
+  for (const g of groups.value) push(g.name);
+  push('DIRECT');
+  push('REJECT');
+  return list;
 });
 
 function onProfileNameBlur() {
@@ -234,7 +241,10 @@ function setTokenExpiryDays(days: number | null) {
   tokenForm.value.expires_local = toDatetimeLocalValue(Date.now() + days * 24 * 3600 * 1000);
 }
 
+let loadSeq = 0;
+
 async function load() {
+  const seq = ++loadSeq;
   try {
     const [pRes, tRes, sRes, gRes, rRes, crRes] = await Promise.all([
       api<{ items: ProfileItem[] }>('/api/profiles'),
@@ -244,6 +254,7 @@ async function load() {
       api<{ items: RulesetItem[] }>('/api/rulesets'),
       api<{ items: CustomRuleItem[] }>('/api/custom-rules'),
     ]);
+    if (seq !== loadSeq) return;
     profiles.value = pRes.items;
     tokens.value = tRes.items;
     subscriptions.value = sRes.items;
@@ -257,6 +268,7 @@ async function load() {
       tokenFilterProfileId.value = 'all';
     }
   } catch (err) {
+    if (seq !== loadSeq) return;
     notify(err instanceof Error ? err.message : '加载失败', 'error');
   }
 }
@@ -388,7 +400,11 @@ async function saveToken() {
   }
 }
 
-async function hotSwapTokenProfile(t: ProfileTokenItem, nextProfileId: string) {
+async function hotSwapTokenProfile(
+  t: ProfileTokenItem,
+  nextProfileId: string,
+  selectEl?: HTMLSelectElement | null,
+) {
   if (!nextProfileId || nextProfileId === t.profile_id) return;
   try {
     await api(`/api/tokens/${t.id}`, { method: 'PUT', body: { profile_id: nextProfileId } });
@@ -396,6 +412,7 @@ async function hotSwapTokenProfile(t: ProfileTokenItem, nextProfileId: string) {
     notify(`Token「${t.name}」已热切换至方案「${targetName}」（客户端无需更换链接）`);
     await load();
   } catch (err) {
+    if (selectEl) selectEl.value = t.profile_id;
     notify(err instanceof Error ? err.message : '切换失败', 'error');
     await load();
   }
@@ -455,12 +472,18 @@ function jumpToProfileTokens(profileId: string) {
   activeTab.value = 'tokens';
 }
 
-function toggleArrayItem(arr: string[], id: string) {
+function toggleArrayItem(arr: string[], id: string, useNoneWhenEmpty = false) {
   const noneIdx = arr.indexOf(NONE_SENTINEL);
   if (noneIdx >= 0) arr.splice(noneIdx, 1);
   const idx = arr.indexOf(id);
-  if (idx >= 0) arr.splice(idx, 1);
-  else arr.push(id);
+  if (idx >= 0) {
+    arr.splice(idx, 1);
+    if (useNoneWhenEmpty && arr.length === 0) {
+      arr.push(NONE_SENTINEL);
+    }
+  } else {
+    arr.push(id);
+  }
 }
 
 function setSelectionAll(arr: string[]) {
@@ -539,20 +562,31 @@ function openQr(p: ProfileItem) {
   qrOpen.value = true;
 }
 
+let previewSeq = 0;
+
 async function openPreview(p: ProfileItem) {
+  const seq = ++previewSeq;
   previewTitle.value = `${p.name} · 合成配置预览与校验`;
   previewOpen.value = true;
   previewData.value = null;
   try {
-    previewData.value = await api(`/api/profiles/${p.id}/preview`);
+    const res = await api<typeof previewData.value>(`/api/profiles/${p.id}/preview`);
+    if (seq !== previewSeq) return;
+    previewData.value = res;
   } catch (err) {
+    if (seq !== previewSeq) return;
     previewOpen.value = false;
     notify(err instanceof Error ? err.message : '预览失败', 'error');
   }
 }
 
 function exportProfileRules(p: ProfileItem) {
-  window.location.href = `/api/profiles/${p.id}/export-rules?format=yaml`;
+  const a = document.createElement('a');
+  a.href = `/api/profiles/${p.id}/export-rules?format=yaml`;
+  a.download = `${p.slug}-rules.yaml`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
 }
 
 function openOrderModal(p: ProfileItem) {
@@ -791,7 +825,7 @@ onMounted(load);
                   :value="t.profile_id"
                   class="select py-0.5 text-xs"
                   title="切换该 Token 绑定的输出方案（热切换，链接不变）"
-                  @change="hotSwapTokenProfile(t, ($event.target as HTMLSelectElement).value)"
+                  @change="hotSwapTokenProfile(t, ($event.target as HTMLSelectElement).value, $event.target as HTMLSelectElement)"
                 >
                   <option v-for="p in profiles" :key="p.id" :value="p.id">
                     {{ p.name }} ({{ p.slug }})
@@ -910,7 +944,7 @@ onMounted(load);
                   ? 'border-blue-500 bg-blue-50 text-blue-700'
                   : 'border-slate-300 bg-white text-slate-600'
               "
-              @click="toggleArrayItem(form.source_ids, s.id)"
+              @click="toggleArrayItem(form.source_ids, s.id, true)"
             >
               {{ s.name }}
             </button>
@@ -951,7 +985,7 @@ onMounted(load);
                   ? 'border-blue-500 bg-blue-50 text-blue-700'
                   : 'border-slate-300 bg-white text-slate-600'
               "
-              @click="toggleArrayItem(form.group_ids, g.id)"
+              @click="toggleArrayItem(form.group_ids, g.id, true)"
             >
               {{ g.name }}
             </button>
@@ -991,7 +1025,7 @@ onMounted(load);
                   ? 'border-blue-500 bg-blue-50 text-blue-700'
                   : 'border-slate-300 bg-white text-slate-600'
               "
-              @click="toggleArrayItem(form.ruleset_ids, rs.id)"
+              @click="toggleArrayItem(form.ruleset_ids, rs.id, true)"
             >
               {{ rs.name }}
             </button>

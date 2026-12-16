@@ -67,6 +67,7 @@ async function testAlertWebhook() {
 }
 
 async function changePassword() {
+  if (changingPwd.value) return;
   if (pwdForm.value.newPassword.length < 6) {
     notify('新密码至少 6 位', 'error');
     return;
@@ -94,7 +95,11 @@ async function changePassword() {
 }
 
 function downloadBackup(includeCache = false) {
-  window.location.href = includeCache ? '/api/system/backup?includeCache=1' : '/api/system/backup';
+  const a = document.createElement('a');
+  a.href = includeCache ? '/api/system/backup?includeCache=1' : '/api/system/backup';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
 }
 
 function triggerRestore() {

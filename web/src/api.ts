@@ -61,7 +61,9 @@ export function formatExpire(expireSec?: number): string {
   if (!expireSec || expireSec <= 0) return '长期 / 未知';
   const ms = expireSec > 1e12 ? expireSec : expireSec * 1000;
   const days = Math.ceil((ms - Date.now()) / 86_400_000);
-  const dateStr = new Date(ms).toISOString().slice(0, 10);
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   if (days < 0) return `${dateStr} (已过期)`;
   return `${dateStr} (剩 ${days} 天)`;
 }

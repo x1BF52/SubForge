@@ -115,9 +115,15 @@ function extractSummary(composed: ComposedResult): ProfileSnapshotSummary {
   let ipv6: boolean | null = null;
   try {
     // Parse only header lines before `proxies:` for fast summary extraction on 100k+ rule files
-    const proxiesIdx = composed.yaml.indexOf('\nproxies:');
-    const headerSlice = proxiesIdx > 0 ? composed.yaml.slice(0, proxiesIdx) : composed.yaml.slice(0, 8192);
-    const doc = yaml.load(headerSlice) as Record<string, unknown> | null;
+    const match = composed.yaml.match(/^(?:---\s*\n)?proxies\s*:/m);
+    const proxiesIdx = match?.index ?? -1;
+    const headerSlice =
+      proxiesIdx > 0
+        ? composed.yaml.slice(0, proxiesIdx)
+        : proxiesIdx === 0
+          ? ''
+          : composed.yaml.slice(0, 8192);
+    const doc = headerSlice ? (yaml.load(headerSlice) as Record<string, unknown> | null) : null;
     if (doc && typeof doc === 'object') {
       if (typeof doc['allow-lan'] === 'boolean') allowLan = doc['allow-lan'];
       if (typeof doc.ipv6 === 'boolean') ipv6 = doc.ipv6;
@@ -178,7 +184,7 @@ export function computeSnapshotDiff(
 
 function storeEntry(cacheKey: string, startVersion: number, entry: CachedDeliveryEntry): void {
   if (configVersion !== startVersion) return;
-  if (deliveryCache.size >= MAX_CACHED_ENTRIES) {
+  if (!deliveryCache.has(cacheKey) && deliveryCache.size >= MAX_CACHED_ENTRIES) {
     const oldest = deliveryCache.keys().next().value;
     if (oldest) deliveryCache.delete(oldest);
   }
@@ -229,8 +235,43 @@ export function getOrBuildDeliveryCache(
   }
 
   const t0 = performance.now();
-  const composed = builder();
-  lastComposeMs = performance.now() - t0;
+  let composed: ComposedResult;
+  try {
+    composed = builder();
+    lastComposeMs = performance.now() - t0;
+  } catch (err) {
+    lastComposeMs = performance.now() - t0;
+    if (format === 'mihomo') {
+      const lkg = getLatestProfileSnapshot(profile.id);
+      if (lkg?.yaml_gzip) {
+        const reason = err instanceof Error ? err.message : String(err);
+        emitAlert({
+          key: `lkg-exc:${profile.id}:${lkg.content_hash}`,
+          level: 'error',
+          title: `方案「${profile.name}」合成异常，已自动回退上次有效配置`,
+          message: `配置合成抛出异常（${reason}），已自动下发最近一次有效快照（${lkg.node_count} 节点 / ${lkg.rule_count} 规则）以防止设备断网。`,
+        });
+        const fallbackEntry: CachedDeliveryEntry = {
+          version: startVersion,
+          expiresAt: Date.now() + 60_000,
+          nodeCount: lkg.node_count,
+          ruleCount: lkg.rule_count,
+          issueCount: 1,
+          userinfoHeader: lkg.userinfo_header,
+          payload: {
+            etag: `"${lkg.content_hash}"`,
+            gzip: lkg.yaml_gzip,
+            raw: null,
+          },
+          usedFallback: true,
+          fallbackReason: reason,
+        };
+        storeEntry(cacheKey, startVersion, fallbackEntry);
+        return fallbackEntry;
+      }
+    }
+    throw err;
+  }
 
   if (format === 'base64') {
     const packed = packPayload(composed.base64);
@@ -283,8 +324,8 @@ export function getOrBuildDeliveryCache(
   const packed = packPayload(composed.yaml);
   const userinfoHeader = composed.userinfo ? formatUserinfoHeader(composed.userinfo) : '';
 
-  // Save Last-Known-Good snapshot when composition succeeds without error issues
-  if (errorIssues.length === 0 && composed.activeNodes.length > 0) {
+  // Save Last-Known-Good snapshot when composition succeeds without error issues & version did not drift
+  if (errorIssues.length === 0 && composed.activeNodes.length > 0 && configVersion === startVersion) {
     try {
       const gzipBlob =
         packed.payload.gzip || new Uint8Array(zlib.gzipSync(Buffer.from(composed.yaml, 'utf8'), { level: 6 }));

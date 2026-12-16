@@ -135,7 +135,7 @@ function parseVmess(uri: string): ProxyNode | null {
   const server = String(json.add || '').trim();
   const port = Number(json.port || 0);
   const uuid = String(json.id || '').trim();
-  if (!server || !port || !uuid) return null;
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535 || !uuid) return null;
 
   const name = String(json.ps || `${server}:${port}`).trim();
   const net = String(json.net || 'tcp').toLowerCase();
@@ -456,11 +456,26 @@ function parseAnytls(uri: string): ProxyNode | null {
 }
 
 function parseWireguard(uri: string): ProxyNode | null {
-  const url = new URL(uri);
+  // Base64 WireGuard private keys may contain raw '/' or '+' before '@' which breaks WHATWG URL
+  let normalizedUri = uri;
+  const schemeEnd = uri.indexOf('://');
+  if (schemeEnd >= 0) {
+    const rest = uri.slice(schemeEnd + 3);
+    const queryIdx = rest.search(/[?#]/);
+    const authority = queryIdx >= 0 ? rest.slice(0, queryIdx) : rest;
+    const atIdx = authority.lastIndexOf('@');
+    if (atIdx > 0) {
+      const rawKey = authority.slice(0, atIdx);
+      const afterAt = rest.slice(atIdx + 1);
+      normalizedUri = `${uri.slice(0, schemeEnd + 3)}${encodeURIComponent(safeDecodeURIComponent(rawKey))}@${afterAt}`;
+    }
+  }
+
+  const url = new URL(normalizedUri);
   const privateKey = safeDecodeURIComponent(url.username);
   const server = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port || 51820);
-  if (!privateKey || !server || !port) return null;
+  if (!privateKey || !server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
 
   const p = url.searchParams;
   const publicKey = (p.get('publickey') || p.get('public-key') || '').trim();
@@ -508,15 +523,16 @@ function parseSocksOrHttp(uri: string): ProxyNode | null {
   const server = url.hostname.replace(/^\[|\]$/g, '');
   const defaultPort = protocol === 'https' ? 443 : protocol.startsWith('socks') ? 1080 : 80;
   const port = Number(url.port || defaultPort);
-  if (!server || !port) return null;
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
 
+  const isSocks = protocol.startsWith('socks');
   const name = safeDecodeURIComponent(url.hash.slice(1)) || `${server}:${port}`;
   const node: ProxyNode = {
     name,
-    type: protocol.startsWith('socks') ? 'socks5' : 'http',
+    type: isSocks ? 'socks5' : 'http',
     server,
     port,
-    udp: true,
+    ...(isSocks ? { udp: true } : {}),
   };
 
   if (url.username) node.username = safeDecodeURIComponent(url.username);
@@ -529,16 +545,17 @@ function parseHostPort(input: string): { host: string; port: number } | null {
   const trimmed = input.trim().replace(/\/$/, '');
   if (trimmed.startsWith('[')) {
     const end = trimmed.indexOf(']');
-    if (end < 0) return null;
+    if (end < 0 || trimmed[end + 1] !== ':') return null;
     const host = trimmed.slice(1, end);
     const port = Number(trimmed.slice(end + 2));
-    return host && port ? { host, port } : null;
+    return host && Number.isInteger(port) && port >= 1 && port <= 65535 ? { host, port } : null;
   }
   const colon = trimmed.lastIndexOf(':');
-  if (colon < 0) return null;
+  if (colon <= 0) return null;
   const host = trimmed.slice(0, colon);
+  if (host.includes(':')) return null; // Bare unbracketed IPv6 is invalid in host:port
   const port = Number(trimmed.slice(colon + 1));
-  return host && port ? { host, port } : null;
+  return host && Number.isInteger(port) && port >= 1 && port <= 65535 ? { host, port } : null;
 }
 
 export function parseProxyUri(line: string): ProxyNode | null {
@@ -662,6 +679,33 @@ export function proxyToUri(proxy: ProxyNode): string | null {
         if (grpcOpts?.['grpc-service-name']) {
           params.set('serviceName', grpcOpts['grpc-service-name']);
         }
+        const h2Opts = proxy['h2-opts'] as Record<string, unknown> | undefined;
+        if (h2Opts) {
+          if (h2Opts.path) params.set('path', String(h2Opts.path));
+          if (Array.isArray(h2Opts.host) && h2Opts.host.length > 0) {
+            params.set('host', String(h2Opts.host[0]));
+          } else if (typeof h2Opts.host === 'string' && h2Opts.host) {
+            params.set('host', h2Opts.host);
+          }
+        }
+        const httpOpts = proxy['http-opts'] as Record<string, unknown> | undefined;
+        if (httpOpts) {
+          if (Array.isArray(httpOpts.path) && httpOpts.path.length > 0) {
+            params.set('path', String(httpOpts.path[0]));
+          } else if (typeof httpOpts.path === 'string' && httpOpts.path) {
+            params.set('path', httpOpts.path);
+          }
+          const hHeaders = httpOpts.headers as Record<string, unknown> | undefined;
+          const hHost = hHeaders?.Host;
+          if (Array.isArray(hHost) && hHost.length > 0) params.set('host', String(hHost[0]));
+          else if (typeof hHost === 'string' && hHost) params.set('host', hHost);
+        }
+        const xhttpOpts = proxy['xhttp-opts'] as Record<string, unknown> | undefined;
+        if (xhttpOpts) {
+          if (xhttpOpts.path) params.set('path', String(xhttpOpts.path));
+          if (xhttpOpts.host) params.set('host', String(xhttpOpts.host));
+          if (xhttpOpts.mode) params.set('mode', String(xhttpOpts.mode));
+        }
         return `vless://${encodeURIComponent(String(proxy.uuid || ''))}@${host}:${proxy.port}?${params.toString()}#${tag}`;
       }
       case 'trojan': {
@@ -744,7 +788,8 @@ export function proxyToUri(proxy: ProxyNode): string | null {
           proxy.username || proxy.password
             ? `${encodeURIComponent(String(proxy.username || ''))}:${encodeURIComponent(String(proxy.password || ''))}@`
             : '';
-        return `${proxy.type}://${auth}${host}:${proxy.port}#${tag}`;
+        const scheme = proxy.type === 'http' && proxy.tls ? 'https' : proxy.type;
+        return `${scheme}://${auth}${host}:${proxy.port}#${tag}`;
       }
       default:
         return null;

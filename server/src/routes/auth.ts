@@ -52,9 +52,9 @@ authRoutes.post('/setup', async (c) => {
     password?: string;
     setupToken?: string;
   };
-  const password = String(body.password || '').trim();
-  if (password.length < 6) {
-    return c.json({ error: '密码长度至少 6 位' }, 400);
+  const password = String(body.password || '');
+  if (password.length < 6 || password.trim().length < 6) {
+    return c.json({ error: '密码长度至少 6 位（不含首尾空白）' }, 400);
   }
 
   const lock = tryAcquireSetupLock(String(body.setupToken || ''));
@@ -154,9 +154,9 @@ authRoutes.post('/change-password', requireAuth, async (c) => {
       newPassword?: string;
     };
     const currentPassword = String(body.currentPassword || '');
-    const newPassword = String(body.newPassword || '').trim();
-    if (newPassword.length < 6) {
-      return c.json({ error: '新密码长度至少 6 位' }, 400);
+    const newPassword = String(body.newPassword || '');
+    if (newPassword.length < 6 || newPassword.trim().length < 6) {
+      return c.json({ error: '新密码长度至少 6 位（不含首尾空白）' }, 400);
     }
     const storedHash = getSetting('password_hash', '');
     if (!(await verifyPasswordAsync(currentPassword, storedHash))) {

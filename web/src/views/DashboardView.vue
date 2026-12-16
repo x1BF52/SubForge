@@ -49,6 +49,7 @@ interface DashboardData {
     raw_node_count: number;
     filtered_node_count: number;
     auto_exclude_expired?: boolean;
+    unavailable_reason?: string | null;
     userinfo: SubscriptionUserinfo;
     last_sync_at: number | null;
     last_status: 'never' | 'ok' | 'error';
@@ -126,6 +127,7 @@ function formatUptime(sec: number): string {
 }
 
 async function clearAlerts() {
+  if (!confirm('确定清空全部运维告警记录？')) return;
   try {
     await api('/api/system/alerts', { method: 'DELETE' });
     notify('已清空告警记录');
@@ -275,7 +277,13 @@ onMounted(load);
               <Badge v-else-if="sub.last_status === 'error'" tone="red">拉取异常（使用缓存）</Badge>
               <Badge v-else tone="amber">未同步</Badge>
               <Badge
-                v-if="sub.enabled && getSubExpiryBadge(sub.userinfo, sub.auto_exclude_expired)"
+                v-if="sub.enabled && sub.unavailable_reason"
+                tone="red"
+              >
+                {{ sub.unavailable_reason }} · 已自动剔除
+              </Badge>
+              <Badge
+                v-else-if="sub.enabled && getSubExpiryBadge(sub.userinfo, sub.auto_exclude_expired)"
                 :tone="getSubExpiryBadge(sub.userinfo, sub.auto_exclude_expired)!.tone"
               >
                 {{ getSubExpiryBadge(sub.userinfo, sub.auto_exclude_expired)!.label }}

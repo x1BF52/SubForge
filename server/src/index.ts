@@ -142,7 +142,8 @@ export function createApp(): Hono {
     if (
       (method === 'POST' || method === 'PUT' || method === 'DELETE') &&
       !nonContentMutation &&
-      c.res.status < 400
+      c.res.status < 400 &&
+      c.res.headers.get('x-subforge-no-bump') !== '1'
     ) {
       bumpConfigVersion();
     }
